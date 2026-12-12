@@ -227,7 +227,7 @@ export interface AccountingBucket {
  * decimals here, at the single point every stage reads through, so the number the page prints is
  * the number the fit consumed and the number a reader retypes into a calculator.
  */
-function logTvl(p: SnapshotProtocol): number {
+export function logTvl(p: SnapshotProtocol): number {
   return Q4(Math.log10(Math.max(1, p.tvl_usd)));
 }
 
@@ -236,7 +236,7 @@ export const Q4 = (x: number): number => Math.round(x * 1e4) / 1e4;
 export const Q6 = (x: number): number => Math.round(x * 1e6) / 1e6;
 
 /** Whether a record is a peer the size curve fits and scores: a token, a positive TVL and a sane mcap/TVL ratio. */
-function valuePeer(p: SnapshotProtocol): boolean {
+export function valuePeer(p: SnapshotProtocol): boolean {
   if (p.mcap_usd === null || p.mcap_usd <= 0 || p.tvl_usd <= 0) return false;
   const ratio = p.mcap_usd / p.tvl_usd;
   return ratio >= VALUE_TRIM_LOW && ratio <= VALUE_TRIM_HIGH;
@@ -1804,6 +1804,15 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, economics: Fa
 }
 
 /** One row of board.json: a pre-token protocol, its rank, its implied value and its farm plan. */
+/** One priced peer beside a projection: its TVL, its market cap, and the curve's value at its TVL. */
+export interface CompRow {
+  slug: string;
+  name: string;
+  tvl_usd: number;
+  mcap_usd: number;
+  fitted_usd: number;
+}
+
 export interface BoardRow {
   rank: number;
   slug: string;
@@ -1836,6 +1845,8 @@ export interface BoardRow {
   derivation: string;
   /** The odds head at this row's features across ODD_CURVE_AGES: the chart's line, not a redraw. */
   odds_curve: number[];
+  /** The three priced peers closest in log10 TVL, with the curve's value at each one's TVL. */
+  comps: CompRow[];
   farm: FarmSummary;
   farm_steps: string[];
 }
@@ -1860,6 +1871,9 @@ export interface ValueEvidence {
   coverage_10: number;
   cap_usd: number;
   support_max_usd: number;
+  /** The peer whose market cap sets the cap, and the step the cap is rounded up to. */
+  cap_from: { name: string; mcap_usd: number };
+  cap_step_usd: number;
   peer_median_multiple: number;
   trim_low: number;
   trim_high: number;
@@ -2049,6 +2063,24 @@ export function buildBoard(snapshot: Snapshot, valueModel: ValueModel = fitValue
     b.ifLaunch.valueUsd - a.ifLaunch.valueUsd ||
     (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0),
   );
+  // The nearest priced peers by log10 TVL, with the fitted value at each one's own TVL: the comps
+  // the projection is interpolated from. Same curve, same cap, so the anchor is checkable arithmetic.
+  const pricedPeers = snapshot.protocols.filter(valuePeer);
+  const compsFor = (p: SnapshotProtocol): CompRow[] => {
+    const lt = logTvl(p);
+    return pricedPeers
+      .filter((q) => q.slug !== p.slug)
+      .map((q) => ({ q, d: Math.abs(logTvl(q) - lt) }))
+      .sort((a, b) => a.d - b.d || (a.q.slug < b.q.slug ? -1 : a.q.slug > b.q.slug ? 1 : 0))
+      .slice(0, 3)
+      .map(({ q }) => ({
+        slug: q.slug,
+        name: q.name,
+        tvl_usd: q.tvl_usd,
+        mcap_usd: q.mcap_usd!,
+        fitted_usd: Math.round(predictIfLaunch(valueModel, q, snapshot.as_of).valueUsd),
+      }));
+  };
   return scored.map((s, i) => {
     return {
       rank: i + 1,
@@ -2086,6 +2118,7 @@ export function buildBoard(snapshot: Snapshot, valueModel: ValueModel = fitValue
       // The chart's line, drawn by the build on ODD_CURVE_AGES; the page plots these numbers and
       // reads the marked point from token_odds, so it cannot disagree with the printed odds.
       odds_curve: ODD_CURVE_AGES.map((a) => round4(predictOddsAtAge(oddsModel, s.p, snapshot.as_of, a))),
+      comps: compsFor(s.p),
       farm: farmSummary(s.farm),
       farm_steps: farmSteps(s.p, s.age, s.farm),
     };
@@ -2159,6 +2192,11 @@ function valueEvidence(snapshot: Snapshot, model: ValueModel): ValueEvidence {
     coverage_10: round4(model.metrics.coverage10),
     cap_usd: model.capUsd,
     support_max_usd: model.supportMaxUsd,
+    cap_from: (() => {
+      const biggest = priced.slice().sort((a, b) => b.mcap_usd! - a.mcap_usd! || (a.slug < b.slug ? -1 : 1))[0]!;
+      return { name: biggest.name, mcap_usd: biggest.mcap_usd! };
+    })(),
+    cap_step_usd: 1e8,
     peer_median_multiple: round4(multiples[Math.floor(multiples.length / 2)] ?? 0),
     trim_low: VALUE_TRIM_LOW,
     trim_high: VALUE_TRIM_HIGH,
