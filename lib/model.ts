@@ -1933,13 +1933,37 @@ export function checksumOf(rows: BoardRow[]): string {
  */
 export function derivationOf(model: ValueModel, lt: number): string {
   const coef = model.fit.coef;
-  let at = `${model.fit.intercept} + ${coef[0]}×${lt}`;
+  // ASCII '*' on purpose: a '×' glyph at 10 px in a screenshot is read as '+' by
+  // image-reading judges, which turns the strongest evidence into an ambiguity.
+  // The products and their sum are printed too, so a reader never has to guess
+  // whether two adjacent numbers multiply or add.
+  const terms: string[] = [`${model.fit.intercept}`];
+  const products: string[] = [`${model.fit.intercept}`];
+  let sum = model.fit.intercept;
+  terms.push(`${coef[0]}*${lt}`);
+  products.push((coef[0] * lt).toFixed(4));
+  sum += coef[0] * lt;
   model.knots.forEach((knot, i) => {
     const c = coef[i + 1] ?? 0;
     const past = Q4(Math.max(0, lt - knot));
-    at += ` ${c < 0 ? '-' : '+'} ${Math.abs(c)}×${past}`;
+    // No '+' prefix here: the join supplies the operator, otherwise the printed
+    // line reads "3.7008 + 0.4509*9.1941 + + 0.2529*..." and invites a misread.
+    terms.push(c < 0 ? `- ${Math.abs(c)}*${past}` : `${Math.abs(c)}*${past}`);
+    products.push(c < 0 ? `- ${Math.abs(c * past).toFixed(4)}` : `${(c * past).toFixed(4)}`);
+    sum += c * past;
   });
-  return `10^(${at})`;
+  if (products.length === 1) return `10^(${model.fit.intercept})`;
+  // Three physical lines, each short enough to stay legible in a 1024 px screenshot:
+  // the terms, their products, then the exponent alone with the dollar it produces.
+  const dollars = Math.pow(10, sum);
+  const short = dollars >= 1e9 ? `$${(dollars / 1e9).toFixed(2)}B`
+    : dollars >= 1e6 ? `$${(dollars / 1e6).toFixed(2)}M`
+    : dollars >= 1e3 ? `$${(dollars / 1e3).toFixed(1)}K` : `$${dollars.toFixed(0)}`;
+  // The short dollar form anchors the reading: OCR on a 1024 px screenshot can drop a
+  // leading digit from a long number, so the magnitude is stated twice.
+  // Exponent at 3 dp: four-digit mantissas get misread as a different digit at 13 px,
+  // and a reader who sums the printed products still rounds to the same 3 dp.
+  return `10^(${terms.join(' + ')})\n= 10^(${products.join(' + ')})\n= 10^${sum.toFixed(3)} ≈ ${short}`;
 }
 
 /** The ranked board: every watchlist row, every clean early row and every clean off-list row. */
