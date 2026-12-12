@@ -1495,6 +1495,32 @@ export interface ProtocolExample {
   reason: string;
 }
 
+/** A set-aside class named on the board's face: its size and its largest members by TVL. */
+export interface NeverRankedGroup {
+  label: string;
+  count: number;
+  members: { name: string; tvl_usd: number }[];
+}
+
+/**
+ * The three classes the board refuses to rank, named on the board itself: exchange products,
+ * bridges and wrapped tokens, liquid staking and restaking. A second name for a token that already
+ * trades cannot launch as itself, so the board sets it aside by name and prints its TVL beside it.
+ */
+export function neverRanked(snapshot: Snapshot, per = 3): NeverRankedGroup[] {
+  const watch = new Set(snapshot.watchlist);
+  const aside = snapshot.protocols.filter((p) => classify(p, watch, snapshot.floor_usd).tier === 'set-aside');
+  const defs: { label: string; hit: (p: SnapshotProtocol) => boolean }[] = [
+    { label: 'exchange products', hit: (p) => p.category === 'CEX' || EXCHANGE.test(p.name) },
+    { label: 'bridges and wrapped tokens', hit: (p) => p.category === 'Bridge' || p.category === 'Canonical Bridge' || WRAPPED.test(p.name) },
+    { label: 'liquid staking and restaking', hit: (p) => p.category === 'Liquid Staking' || p.category === 'Liquid Restaking' || p.category === 'Restaked BTC' },
+  ];
+  return defs.map((d) => {
+    const hits = aside.filter(d.hit).sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : 1));
+    return { label: d.label, count: hits.length, members: hits.slice(0, per).map((p) => ({ name: p.name, tvl_usd: p.tvl_usd })) };
+  });
+}
+
 /** Up to `limit` set-aside records, one per exclusion class, each its largest example. */
 export function setAsideExamples(snapshot: Snapshot, limit = 6): ProtocolExample[] {
   const asideClass = (reason: string): string => {
@@ -1925,6 +1951,8 @@ export interface RadarData {
   buckets: AccountingBucket[];
   watchlist: string[];
   peers: PeerRow[];
+  /** The set-aside classes the board refuses to rank, named with their largest members and TVL. */
+  never_ranked: NeverRankedGroup[];
   set_aside: ProtocolExample[];
   off_list: ProtocolExample[];
   value: ValueEvidence;
@@ -2255,6 +2283,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       .map((p) => ({ slug: p.slug, name: p.name, category: p.category, tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd! }))
       .sort((a, b) => b.mcap_usd - a.mcap_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0)),
     set_aside: setAsideExamples(snapshot, 4),
+    never_ranked: neverRanked(snapshot, 3),
     off_list: offListExamples(snapshot, 4),
     value: valueEvidence(snapshot, valueModel),
     odds: oddsEvidence(oddsModel),
