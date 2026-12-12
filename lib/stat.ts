@@ -228,8 +228,8 @@ function sigmoid(z: number): number {
   return 1 / (1 + Math.exp(-t));
 }
 
-/** L2 logistic regression by damped Newton steps. */
-export function fitLogit(samples: Sample[], groupNames: string[], l2: number, iterations: number): LinearFit {
+/** L2 logistic regression by damped Newton steps, one optional observation weight per sample. */
+export function fitLogit(samples: Sample[], groupNames: string[], l2: number, iterations: number, weights?: number[]): LinearFit {
   const k = 1 + (samples[0]?.x.length ?? 0) + groupNames.length;
   let w = new Array<number>(k).fill(0);
   const rows = samples.map((s) => design(s, groupNames));
@@ -238,11 +238,12 @@ export function fitLogit(samples: Sample[], groupNames: string[], l2: number, it
     const H: number[][] = Array.from({ length: k }, () => new Array<number>(k).fill(0));
     for (let i = 0; i < samples.length; i++) {
       const row = rows[i]!;
+      const sw = weights === undefined ? 1 : weights[i]!;
       let z = 0;
       for (let j = 0; j < k; j++) z += w[j]! * row[j]!;
       const p = sigmoid(z);
-      const err = p - samples[i]!.y;
-      const v = p * (1 - p);
+      const err = (p - samples[i]!.y) * sw;
+      const v = sw * p * (1 - p);
       for (let j = 0; j < k; j++) {
         g[j] += err * row[j]!;
         for (let l = 0; l < k; l++) H[j]![l] += v * row[j]! * row[l]!;
