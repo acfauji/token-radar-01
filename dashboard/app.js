@@ -110,7 +110,7 @@
       kpi('Range holds', pct(D.value.coverage_25, 0), 'P25–75 · P10–90 ' + pct(D.value.coverage_10, 0), 'var(--amber)') +
       kpi('Odds Brier', D.odds.brier.toFixed(3), 'OOF · base ' + ((D.odds.n - D.odds.positives) * D.odds.positives / (D.odds.n * D.odds.n)).toFixed(3), 'var(--blue)') +
       kpi('Odds AUC', D.odds.auc.toFixed(3), D.odds.n + ' rows · ' + D.odds.positives + ' token', 'var(--violet)') +
-      kpi('Terms kept', '1 / 2', 'value TVL · odds 8', 'var(--mint)') +
+      kpi('Terms kept', '1 / ' + D.odds.feature_names.length, 'value TVL · odds 11 + ' + (D.odds.feature_names.length - 11) + ' chain', 'var(--mint)') +
       kpi('Verdicts', VC.FARM + '/' + VC.THIN + '/' + VC.SKIP, 'FARM / THIN / SKIP', 'var(--coral)');
 
     var segs = D.buckets.map(function (b) {
@@ -134,7 +134,7 @@
       '</div>' +
       '<div class="grid meth">' +
         '<div class="card"><h4>If-launch value</h4><p><b>log10 mcap = ' + D.value.intercept.toFixed(3) + ' + ' + D.value.coefficients[0].toFixed(3) + ' · log10 TVL</b>. Growth, age and category were tested and dropped; odds carry them. Cap <b>' + usd(D.value.cap_usd) + '</b>.</p></div>' +
-        '<div class="card"><h4>Token odds</h4><p>Logistic on TVL, growth, age, chains and category. <b>AUC ' + D.odds.auc.toFixed(3) + '</b> · <b>Brier ' + D.odds.brier.toFixed(3) + '</b>, five held-out folds.</p></div>' +
+        '<div class="card"><h4>Token odds</h4><p>Logistic on TVL, growth, an age spline, chains, chain dummies and category. <b>AUC ' + D.odds.auc.toFixed(3) + '</b> · <b>Brier ' + D.odds.brier.toFixed(3) + '</b>, five held-out folds.</p></div>' +
         '<div class="card"><h4>Implied · range</h4><p><b>implied = if-launch × odds</b>, floored at $1. P25–P75: 200 seeded refits + residual. Seed <b>0x' + D.seed.toString(16) + '</b>.</p></div>' +
       '</div>';
   }
@@ -295,11 +295,19 @@
     var g = clamp((row.change_7d == null ? 0 : row.change_7d) / 100, -0.6, 1.2);
     var f = {
       log10_tvl: lt, log10_tvl_sq: lt * lt, growth_frac: g, age_years: ageY,
-      age_years_sq: ageY * ageY, chains_log: Math.log1p((row.chains || []).length),
+      chains_log: Math.log1p((row.chains || []).length),
       age_unknown: row.listed_at == null ? 1 : 0
     };
     var z = D.odds.intercept;
-    D.odds.feature_names.forEach(function (n, i) { z += D.odds.coefficients[i] * (f[n] || 0); });
+    D.odds.feature_names.forEach(function (n, i) {
+      var v = f[n];
+      if (v === undefined) {
+        if (n.indexOf('age_hinge_') === 0) v = Math.max(0, ageY - parseFloat(n.slice(10)));
+        else if (n.indexOf('chain:') === 0) v = (row.chains || []).indexOf(n.slice(6)) >= 0 ? 1 : 0;
+        else v = 0;
+      }
+      z += D.odds.coefficients[i] * v;
+    });
     var eff = D.odds.category_effects.filter(function (x) { return x.category === (row.category || '(none)'); })[0];
     if (eff) z += eff.effect_log10;
     return 1 / (1 + Math.exp(-clamp(z, -30, 30)));
@@ -339,12 +347,12 @@
     var kept = row.model.category_kept;
     var catTxt = kept
       ? 'add <b>' + (row.model.category_effect_log10 >= 0 ? '+' : '') + row.model.category_effect_log10.toFixed(3) + '</b> for ' + esc(row.category || 'no category')
-      : 'no category term: <b>failed the both-fold 1% cut</b> (' + D.value.category_tests.map(function (t) { return 'fold ' + t.fold + ' ' + (t.improvement >= 0 ? '+' : '') + (t.improvement * 100).toFixed(1) + '%'; }).join(', ') + ')';
+      : 'no category term: <b>failed the five-fold 1% cut</b> (' + D.value.category_tests.map(function (t) { return 'fold ' + t.fold + ' ' + (t.improvement >= 0 ? '+' : '') + (t.improvement * 100).toFixed(1) + '%'; }).join(', ') + ')';
     var steps =
       '<div class="step"><div class="t">Take the snapshot TVL <b>' + usdFull(row.tvl_usd) + '</b>; in log10 dollars that is <b>' + row.model.log10_tvl.toFixed(3) + '</b>.</div></div>' +
       '<div class="step"><div class="t">Apply the fitted size curve: <b>' + D.value.intercept.toFixed(3) + ' + ' + D.value.coefficients[0].toFixed(3) + ' × ' + row.model.log10_tvl.toFixed(3) + ' = ' + (D.value.intercept + D.value.coefficients[0] * row.model.log10_tvl).toFixed(3) + '</b> log10 dollars.</div></div>' +
       '<div class="step"><div class="t">Category effect: ' + catTxt + '. If-launch value <b>' + usdFull(row.if_launch_value_usd) + '</b>' + (row.model.capped ? ' after the ' + usd(D.value.cap_usd) + ' cap' : '') + '.</div></div>' +
-      '<div class="step"><div class="t">Token odds: logistic on TVL, ' + (row.change_7d == null ? 'no 7D change' : signed(row.change_7d) + ' 7D growth') + ', ' + age(row.age_days) + ' listed, ' + (row.chains || []).length + ' chain(s) and category → <b>' + pct(row.token_odds, 1) + '</b>.</div></div>' +
+      '<div class="step"><div class="t">Token odds: logistic on TVL, ' + (row.change_7d == null ? 'no 7D change' : signed(row.change_7d) + ' 7D growth') + ', ' + age(row.age_days) + ' listed, ' + (row.chains || []).length + ' chain(s), chain dummies and category → <b>' + pct(row.token_odds, 1) + '</b>.</div></div>' +
       '<div class="step"><div class="t">Multiply: <b>' + usdFull(row.if_launch_value_usd) + ' × ' + pct(row.token_odds, 1) + ' = ' + usdFull(row.implied_value_usd) + '</b>, rank <b>#' + row.rank + '</b> of ' + D.board_size + '.</div></div>' +
       '<div class="step"><div class="t">Range: 200 seeded refits put the middle half at <b>' + usd(row.range_p25_usd) + '–' + usd(row.range_p75_usd) + '</b>; rank range <b>' + row.rank_low + '–' + row.rank_high + '</b>. P10–P90 is ' + usd(row.range_p10_usd) + '–' + usd(row.range_p90_usd) + '.</div></div>';
 
@@ -475,12 +483,12 @@
       '<h3 style="margin:6px 0 9px;font:600 14px var(--sans)">Model evidence · all numbers held out</h3>' +
       '<div class="grid meth">' +
         '<div class="card"><h4>Size curve</h4><p><b>log10 mcap = ' + D.value.intercept.toFixed(4) + ' + ' + D.value.coefficients[0].toFixed(4) + ' · log10 TVL</b>. Fit on <b>' + D.value.n + '</b> priced peers with a Huber loss; <b>' + D.value.median_miss_multiple.toFixed(2) + '×</b> median held-out miss, <b>' + pct(D.value.within_10x, 0) + '</b> inside 10×. Rank correlation <b>' + D.value.rank_correlation.toFixed(3) + '</b>.</p></div>' +
-        '<div class="card"><h4>Terms tested, not assumed</h4><p>Growth, age, chain count and category were each fitted and scored on both halves. The category effect cut one fold and hurt the other, so it is <b>' + (D.value.category_kept ? 'kept' : 'dropped') + '</b>. A term stays only if it cuts both held-out errors by 1% relative.</p></div>' +
+        '<div class="card"><h4>Terms tested, not assumed</h4><p>Growth, age, chain count and category were each fitted and scored on five held-out folds. The category effect cleared the 1% cut on <b>' + D.value.category_tests.filter(function (t) { return t.improvement >= 0.01; }).length + ' of ' + D.value.category_tests.length + '</b> folds, so it is <b>' + (D.value.category_kept ? 'kept' : 'dropped') + '</b>. A term stays only if it clears the cut on every fold.</p></div>' +
         '<div class="card"><h4>Uncertainty</h4><p><b>' + 200 + '</b> seeded bootstrap refits. The middle half holds <b>' + pct(D.value.coverage_25, 0) + '</b> of priced peers (nominal 50%); P10–P90 holds <b>' + pct(D.value.coverage_10, 0) + '</b> (nominal 80%). Cap <b>' + usd(D.value.cap_usd) + '</b> = 2× the largest peer.</p></div>' +
       '</div>' +
       '<div class="modelgrid" style="margin-top:10px"><div class="card"><h3>Value model · coefficients</h3><p class="note">Response log10(market cap). Features in order; the intercept is log10 dollars at TVL = 1.</p>' + coefTable(D.value.feature_names, D.value.coefficients, D.value.intercept) +
         '<div class="foldtest">' + vt + '</div><p class="note" style="margin:8px 0 0">Residual quantiles (log10): P10 ' + D.value.quantiles.p10.toFixed(3) + ' · P25 ' + D.value.quantiles.p25.toFixed(3) + ' · P50 ' + D.value.quantiles.p50.toFixed(3) + ' · P75 ' + D.value.quantiles.p75.toFixed(3) + ' · P90 ' + D.value.quantiles.p90.toFixed(3) + '.</p></div>' +
-        '<div class="card"><h3>Odds model · coefficients</h3><p class="note">Response “the snapshot records a token”. 5-fold out-of-fold metrics; category effects are shrunken deviations.</p>' + coefTable(D.odds.feature_names, D.odds.coefficients, D.odds.intercept) + oddsTests + '</div></div>' +
+        '<div class="card"><h3>Odds model · coefficients</h3><p class="note">Response “the snapshot records a token”. 5-fold out-of-fold metrics; an age spline and chain dummies carry listing age and chain footprint; category effects are shrunken deviations.</p>' + coefTable(D.odds.feature_names, D.odds.coefficients, D.odds.intercept) + oddsTests + '</div></div>' +
       '<div class="card" style="margin-top:10px"><h3>Priced peers · the curve the model learned</h3><p class="note">Each dot is a protocol that already trades: TVL on the horizontal, market cap on the vertical, both log10. The mint line is the fitted size curve; the amber dot is the board\'s #1 pre-token row projected at its TVL.</p>' + scatter() + '</div>' +
       '<div class="modelgrid" style="margin-top:10px"><div class="card"><h3>Odds calibration</h3><p class="note">Deciles of predicted odds on the held-out folds. The realised rate should track the prediction.</p>' + calibrationTable() + '</div>' +
         '<div class="card"><h3>What the model refuses to claim</h3><p class="note">It never says a protocol will launch a token: it says whether the snapshot records one. It never ranks a token that already trades. It never hides a protocol: every one of the ' + D.protocol_size + ' sits in a named bucket. It never trusts a single fold: every term and every range is held out. And it never uses the clock: the run is a pure function of the sealed snapshot and seed 0x' + D.seed.toString(16) + '.</p><p class="note" style="margin:8px 0 0">Category effects (log10): ' + (D.value.category_effects.length ? D.value.category_effects.map(function (x) { return esc(x.category) + ' ' + x.effect_log10.toFixed(2); }).join(' · ') : 'none kept in the value curve') + '.</p></div></div>';
