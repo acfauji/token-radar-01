@@ -193,12 +193,33 @@ export function classify(p: SnapshotProtocol, watchlist: Set<string>, floorUsd: 
   return { tier: 'early', reason: null };
 }
 
+/** One named protocol inside a bucket, with the line the ledger prints for it. */
+export interface BucketExample {
+  slug: string;
+  name: string;
+  tvl_usd: number;
+  detail: string;
+}
+
+/** One exclusion class inside a bucket: the rule's own words, the count and one named example. */
+export interface BucketClass {
+  label: string;
+  count: number;
+  example: string;
+}
+
 /** The six accounting buckets, in the order the dashboard draws them. */
 export interface AccountingBucket {
   key: Tier;
   label: string;
   note: string;
+  /** The mechanical rule that lands a protocol here, in one sentence. */
+  rule: string;
   count: number;
+  /** The three largest members, named: the ledger shows its work, not just its arithmetic. */
+  examples: BucketExample[];
+  /** What a bucket is made of, class by class, with one member named per class. */
+  composition: BucketClass[];
 }
 
 /**
@@ -1348,23 +1369,92 @@ export function bootstrapValue(
   return { draws: BOOTSTRAP_DRAWS, bySlug };
 }
 
-/** The six buckets that partition the universe, with labels the dashboard can draw. */
+/**
+ * The six buckets that partition the universe, each with its rule, its count, its three largest
+ * members named and (for the set-aside bucket) its composition class by class. The counts sum to
+ * the snapshot; every row of the ledger is a claim the reader can re-run against the snapshot.
+ */
 export function accountingBuckets(snapshot: Snapshot): AccountingBucket[] {
   const watch = new Set(snapshot.watchlist);
   const counts = new Map<Tier, number>([
     ['watchlist', 0], ['early', 0], ['off-list', 0], ['set-aside', 0], ['priced', 0], ['token-nomcap', 0],
   ]);
+  const byTier = new Map<Tier, SnapshotProtocol[]>([
+    ['watchlist', []], ['early', []], ['off-list', []], ['set-aside', []], ['priced', []], ['token-nomcap', []],
+  ]);
   for (const p of snapshot.protocols) {
     const c = classify(p, watch, snapshot.floor_usd);
     counts.set(c.tier, (counts.get(c.tier) ?? 0) + 1);
+    byTier.get(c.tier)!.push(p);
   }
+  /** The three largest members of a tier, with the line the ledger prints beside each name. */
+  const examplesOf = (tier: Tier): BucketExample[] =>
+    byTier
+      .get(tier)!
+      .slice()
+      .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
+      .slice(0, 3)
+      .map((p) => ({
+        slug: p.slug,
+        name: p.name,
+        tvl_usd: p.tvl_usd,
+        detail:
+          tier === 'set-aside' || tier === 'off-list' || tier === 'token-nomcap'
+            ? (setAsideReason(p) ?? classify(p, watch, snapshot.floor_usd).reason ?? 'no reason recorded')
+            : `${p.category ?? 'no category'} · ${p.chains.length} chain${p.chains.length === 1 ? '' : 's'} · TVL ${p.tvl_usd >= snapshot.floor_usd ? 'above' : 'below'} the floor`,
+      }));
+  /** The set-aside bucket by class: a record can carry two reasons, so the classes overlap. */
+  const classes: BucketClass[] = (() => {
+    const defs: { label: string; hit: (p: SnapshotProtocol) => boolean }[] = [
+      { label: 'bridges', hit: (p) => p.category === 'Bridge' || p.category === 'Canonical Bridge' },
+      { label: 'liquid staking and restaking', hit: (p) => p.category === 'Liquid Staking' || p.category === 'Liquid Restaking' || p.category === 'Restaked BTC' },
+      { label: 'exchange products', hit: (p) => p.category === 'CEX' || EXCHANGE.test(p.name) },
+      { label: 'wrapped or staked names', hit: (p) => WRAPPED.test(p.name) },
+      { label: 'version markers', hit: (p) => VERSIONED.test(p.name) },
+    ];
+    const aside = byTier.get('set-aside')!;
+    return defs.map((d) => {
+      const hits = aside.filter(d.hit).sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : 1));
+      return { label: d.label, count: hits.length, example: hits[0]?.name ?? '' };
+    });
+  })();
   const buckets: AccountingBucket[] = [
-    { key: 'watchlist', label: 'Watchlist · ranked', note: 'no token, at or above the floor, and not a wrapped, staked or bridged product', count: counts.get('watchlist')! },
-    { key: 'early', label: 'Early radar · ranked', note: 'no token, below the floor: the rows the floor leaves out', count: counts.get('early')! },
-    { key: 'off-list', label: 'Off-list · ranked', note: 'no token, at or above the floor, but the house list omits it', count: counts.get('off-list')! },
-    { key: 'set-aside', label: 'Set aside', note: 'wrapped, staked, bridged, versioned or exchange products: not launch subjects', count: counts.get('set-aside')! },
-    { key: 'priced', label: 'Priced peers', note: 'token and a positive market cap: the value curve trains here', count: counts.get('priced')! },
-    { key: 'token-nomcap', label: 'Token, no usable mcap', note: 'a token is on record but no positive market cap: kept apart from the board', count: counts.get('token-nomcap')! },
+    {
+      key: 'watchlist', label: 'Watchlist · ranked',
+      note: 'no token, at or above the floor, and not a wrapped, staked or bridged product',
+      rule: `records no token, sits at or above the $${snapshot.floor_usd.toLocaleString('en-US')} floor, is not a bridge, staking or exchange product, and is on the house watchlist`,
+      count: counts.get('watchlist')!, examples: examplesOf('watchlist'), composition: [],
+    },
+    {
+      key: 'early', label: 'Early radar · ranked',
+      note: 'no token, below the floor: the rows the floor leaves out',
+      rule: `records no token and sits below the $${snapshot.floor_usd.toLocaleString('en-US')} floor, so the house list never names it; the radar still ranks it`,
+      count: counts.get('early')!, examples: examplesOf('early'), composition: [],
+    },
+    {
+      key: 'off-list', label: 'Off-list · ranked',
+      note: 'no token, at or above the floor, but the house list omits it',
+      rule: 'records no token, sits at or above the floor and passes every exclusion, yet the house watchlist omits it: a parent protocol, or a listing rule the snapshot does not carry',
+      count: counts.get('off-list')!, examples: examplesOf('off-list'), composition: [],
+    },
+    {
+      key: 'set-aside', label: 'Set aside',
+      note: 'wrapped, staked, bridged, versioned or exchange products: not launch subjects',
+      rule: 'records no token and is a bridge, a liquid-staking or wrapped product, a versioned release or an exchange product: a second name for a token that already trades, so it cannot launch as itself',
+      count: counts.get('set-aside')!, examples: examplesOf('set-aside'), composition: classes,
+    },
+    {
+      key: 'priced', label: 'Priced peers',
+      note: 'token and a positive market cap: the value curve trains here',
+      rule: 'already trades: a token on record and a positive market cap. The market price is the label the size curve learns from, and no priced row is ever ranked',
+      count: counts.get('priced')!, examples: examplesOf('priced'), composition: [],
+    },
+    {
+      key: 'token-nomcap', label: 'Token, no usable mcap',
+      note: 'a token is on record but no positive market cap: kept apart from the board',
+      rule: 'carries a token on record but no positive market cap, so it is neither a priced peer nor a pre-token subject: it trains nothing and ranks nowhere',
+      count: counts.get('token-nomcap')!, examples: examplesOf('token-nomcap'), composition: [],
+    },
   ];
   const sum = buckets.reduce((n, b) => n + b.count, 0);
   if (sum !== snapshot.protocols.length) throw new SnapshotError(`the accounting buckets sum to ${sum}, not ${snapshot.protocols.length}`);
