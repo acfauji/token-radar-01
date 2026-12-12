@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token Radar · pre-token launch board</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="app">
+  <header class="top">
+    <div class="brand">
+      <span class="mark">TR</span>
+      <div>
+        <strong>TOKEN RADAR</strong>
+        <span class="sub" id="brand-sub">pre-token launch board</span>
+      </div>
+    </div>
+    <div class="topmeta" id="topmeta"></div>
+  </header>
+  <nav class="tabs" id="tabs" aria-label="Views">
+    <a href="#board" data-tab="board">Board</a>
+    <a href="#ledger" data-tab="ledger">Ledger</a>
+    <a href="#model" data-tab="model">Model evidence</a>
+    <span class="tabspacer"></span>
+    <button class="ghost" id="export-csv" type="button">CSV</button>
+    <button class="ghost" id="export-json" type="button">JSON</button>
+  </nav>
+  <main id="view"></main>
+  <footer class="foot" id="foot"></footer>
+</div>
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
