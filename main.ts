@@ -94,6 +94,6 @@ writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEX
 
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.buckets.find((b) => b.key === 'early')!.count} early, ${radar.buckets.find((b) => b.key === 'set-aside')!.count} set aside)\n` +
-    `token radar: value model misses x${radar.value.median_miss_multiple.toFixed(2)} held out; token odds AUC ${radar.odds.auc.toFixed(3)}, Brier ${radar.odds.brier.toFixed(3)}; checksum ${radar.checksum}\n` +
+    `token radar: value model misses x${radar.value.median_miss_multiple.toFixed(2)} held out (walk-forward x${radar.value.walk.median_miss_multiple.toFixed(2)}); token odds AUC ${radar.odds.auc.toFixed(3)} (walk ${radar.odds.walk.auc.toFixed(3)}), Brier ${radar.odds.brier.toFixed(3)} (walk ${radar.odds.walk.brier.toFixed(3)}); checksum ${radar.checksum}\n` +
     `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (${dashboardFiles.length} files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
 );
