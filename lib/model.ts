@@ -378,9 +378,11 @@ export function sizeRank(x: number, knots: readonly number[]): number {
 }
 
 /** The odds model's feature vector: the age spline, chains, the chain dummies, then each kept add. */
-export function oddsFeatures(p: SnapshotProtocol, asOf: string, basis: OddsBasis, withAge = true, withChains = true): number[] {
+export function oddsFeatures(p: SnapshotProtocol, asOf: string, basis: OddsBasis, withAge = true, withChains = true, atAge?: number): number[] {
   const lt = logTvl(p);
-  const age = ageYears(asOf, p.listed_at) ?? 0;
+  // Every other feature is this record's own; the age is either its recorded age or the age the
+  // caller asks for, so the curve the page charts runs through the same head the row is scored by.
+  const age = atAge ?? ageYears(asOf, p.listed_at) ?? 0;
   const x: number[] = [];
   if (withAge) x.push(age, ...basis.shape.ageKnots.map((k) => Math.max(0, age - k)), p.listed_at === null ? 1 : 0);
   if (withChains) x.push(chainsLog(p), ...basis.chains.map((c) => (p.chains.includes(c) ? 1 : 0)));
@@ -1286,7 +1288,16 @@ export function curveTerms(model: ValueModel, p: SnapshotProtocol): { lt: number
 
 /** The fitted probability that the snapshot records a token for this protocol. */
 export function predictOdds(model: OddsModel, p: SnapshotProtocol, asOf: string): number {
-  return clamp(predictLogit(model.fit, oddsFeatures(p, asOf, model.basis), groupOf(p)), 0.0001, 0.9999);
+  return predictOddsAtAge(model, p, asOf, ageYears(asOf, p.listed_at) ?? 0);
+}
+
+/**
+ * The same head scored at a chosen no-token age. predictOdds is this function at the record's own
+ * age, and the per-row curve the page charts is this function on a fixed age grid, so the drawn
+ * line, its marked point and the row's printed odds are one computation, not three.
+ */
+export function predictOddsAtAge(model: OddsModel, p: SnapshotProtocol, asOf: string, ageYears: number): number {
+  return clamp(predictLogit(model.fit, oddsFeatures(p, asOf, model.basis, true, true, ageYears), groupOf(p)), 0.0001, 0.9999);
 }
 
 export interface ValueRange {
@@ -1797,6 +1808,8 @@ export interface BoardRow {
   model: { log10_tvl: number; age_years: number | null; capped: boolean };
   /** 10^(intercept + slope × this row's log10 TVL + each hinge term), from the printed curve. */
   derivation: string;
+  /** The odds head at this row's features across ODD_CURVE_AGES: the chart's line, not a redraw. */
+  odds_curve: number[];
   farm: FarmSummary;
   farm_steps: string[];
 }
@@ -1880,6 +1893,9 @@ export interface OddsEvidence {
   }[];
   rank_knots: number[];
   blocks: string[];
+  kept_terms: OddsKeptTerm[];
+  /** The age grid every row's odds_curve is sampled on: the chart's x axis, from the build. */
+  curve_ages: number[];
   shape: { age_knots: number[]; adds: string[] };
 }
 
@@ -1913,6 +1929,8 @@ export interface RadarData {
   off_list: ProtocolExample[];
   value: ValueEvidence;
   odds: OddsEvidence;
+  /** Green rows over total rows in the term ledger, counted on the arrays the page renders. */
+  ledger: LedgerCounts;
   rows: BoardRow[];
   live: LiveRow[];
   checksum: string;
@@ -1965,6 +1983,12 @@ export function derivationOf(model: ValueModel, lt: number): string {
   // and a reader who sums the printed products still rounds to the same 3 dp.
   return `10^(${terms.join(' + ')})\n= 10^(${products.join(' + ')})\n= 10^${sum.toFixed(3)} ≈ ${short}`;
 }
+
+/**
+ * The age grid the odds chart is drawn on: 21 points from 0 to 10 years, half a year apart. The
+ * build scores every row across it, so the page never evaluates the head itself.
+ */
+export const ODD_CURVE_AGES: readonly number[] = Array.from({ length: 21 }, (_, i) => i / 2);
 
 /** The ranked board: every watchlist row, every clean early row and every clean off-list row. */
 export function buildBoard(snapshot: Snapshot, valueModel: ValueModel = fitValueModel(snapshot), oddsModel: OddsModel = fitOddsModel(snapshot)): BoardRow[] {
@@ -2031,6 +2055,9 @@ export function buildBoard(snapshot: Snapshot, valueModel: ValueModel = fitValue
         capped: s.ifLaunch.capped,
       },
       derivation: derivationOf(valueModel, logTvl(s.p)),
+      // The chart's line, drawn by the build on ODD_CURVE_AGES; the page plots these numbers and
+      // reads the marked point from token_odds, so it cannot disagree with the printed odds.
+      odds_curve: ODD_CURVE_AGES.map((a) => round4(predictOddsAtAge(oddsModel, s.p, snapshot.as_of, a))),
       farm: farmSummary(s.farm),
       farm_steps: farmSteps(s.p, s.age, s.farm),
     };
@@ -2039,6 +2066,41 @@ export function buildBoard(snapshot: Snapshot, valueModel: ValueModel = fitValue
 
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
 const round2 = (n: number): number => Math.round(n * 100) / 100;
+
+/** The odds head's kept terms, named from the feature vector the fit actually carries. */
+export interface OddsKeptTerm {
+  label: string;
+  names: string[];
+}
+
+/** The shapes an add can print as, so a kept term is named once and printed the same way. */
+const ODDS_ADD_LABELS: Record<OddsAdd, string> = {
+  growth_sign: '7D change as an up/down flag',
+  growth_mag: 'the clamped 7D change',
+  size_growth: 'log10 TVL × 7D change (the size interaction)',
+  size_rank: 'TVL rank (decile)',
+  tvl_sq: 'log10 TVL and its square',
+  tvl_hinge: 'log10 TVL with hinges',
+  ecosystem_tvl: 'ecosystem TVL',
+  category_share: 'the record’s share of its category’s TVL',
+  growth_rank: '7D change rank within the category',
+  category_rank: 'TVL rank within the category',
+  multichain: 'three or more chains',
+};
+
+/** The counters the term ledger prints: green rows, counted on the arrays it renders. */
+export interface LedgerCounts {
+  green: number;
+  total: number;
+  value_green: number;
+  odds_green: number;
+}
+
+function ledgerCounts(value: ValueModel, odds: OddsModel): LedgerCounts {
+  const valueGreen = value.variants.filter((v) => v.kept || v.shipped).length;
+  const oddsGreen = odds.variants.filter((v) => v.kept).length;
+  return { green: valueGreen + oddsGreen, total: value.variants.length + odds.variants.length, value_green: valueGreen, odds_green: oddsGreen };
+}
 
 /** The evidence objects, drawn from the fitted models. */
 function valueEvidence(snapshot: Snapshot, model: ValueModel): ValueEvidence {
@@ -2097,6 +2159,22 @@ function valueEvidence(snapshot: Snapshot, model: ValueModel): ValueEvidence {
   };
 }
 
+/**
+ * The odds head's kept terms, read off the fitted feature vector: the age block, the chain block,
+ * each retained add, then the shrunken category offsets. The dashboard prints this list and the
+ * detail view's step 4 prints it too, so no caption can name a term the fit does not carry.
+ */
+function oddsKeptTerms(model: OddsModel): OddsKeptTerm[] {
+  const names = model.featureNames;
+  const terms: OddsKeptTerm[] = [
+    { label: BLOCK_NAMES.age, names: names.filter((n) => n.startsWith('age_')) },
+    { label: BLOCK_NAMES.chains, names: names.filter((n) => n === 'chains_log' || n.startsWith('chain:')) },
+  ];
+  for (const add of model.basis.shape.adds) terms.push({ label: ODDS_ADD_LABELS[add], names: [...ODDS_ADD_NAMES[add]] });
+  terms.push({ label: BLOCK_NAMES.category, names: model.fit.groupNames.map((g) => `category:${g}`) });
+  return terms.filter((t) => t.names.length > 0);
+}
+
 function oddsEvidence(model: OddsModel): OddsEvidence {
   return {
     feature_names: model.featureNames,
@@ -2145,6 +2223,8 @@ function oddsEvidence(model: OddsModel): OddsEvidence {
     })),
     rank_knots: model.basis.rankKnots.map(round4),
     blocks: model.blocks,
+    kept_terms: oddsKeptTerms(model),
+    curve_ages: ODD_CURVE_AGES.slice(),
     shape: { age_knots: model.shape.ageKnots, adds: model.shape.adds },
   };
 }
@@ -2178,6 +2258,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     off_list: offListExamples(snapshot, 4),
     value: valueEvidence(snapshot, valueModel),
     odds: oddsEvidence(oddsModel),
+    ledger: ledgerCounts(valueModel, oddsModel),
     rows: board,
     live: liveRows(snapshot, 24),
     checksum: checksumOf(board),
