@@ -201,10 +201,18 @@ export interface AccountingBucket {
   count: number;
 }
 
-/** The snapshot's figures for one protocol, as every model stage sees them. */
+/**
+ * The snapshot's figures for one protocol, as every model stage sees them. Rounded to four
+ * decimals here, at the single point every stage reads through, so the number the page prints is
+ * the number the fit consumed and the number a reader retypes into a calculator.
+ */
 function logTvl(p: SnapshotProtocol): number {
-  return Math.log10(Math.max(1, p.tvl_usd));
+  return Q4(Math.log10(Math.max(1, p.tvl_usd)));
 }
+
+/** The published quanta: four decimals at the input, six on the coefficients the page prints. */
+export const Q4 = (x: number): number => Math.round(x * 1e4) / 1e4;
+export const Q6 = (x: number): number => Math.round(x * 1e6) / 1e6;
 
 /** Whether a record is a peer the size curve fits and scores: a token, a positive TVL and a sane mcap/TVL ratio. */
 function valuePeer(p: SnapshotProtocol): boolean {
@@ -237,7 +245,7 @@ function chainsLog(p: SnapshotProtocol): number {
  */
 export function valueFeatures(p: SnapshotProtocol, knots: readonly number[]): number[] {
   const lt = logTvl(p);
-  return [lt, ...knots.map((k) => Math.max(0, lt - k))];
+  return [lt, ...knots.map((k) => Q4(Math.max(0, lt - k)))];
 }
 
 /** The knots of a peer set: fixed quantiles of its log10 TVL, so the curve's shape never sees a label. */
@@ -504,7 +512,7 @@ function valueRows(snapshot: Snapshot, low: number = VALUE_TRIM_LOW, high: numbe
 
 const designOf = (r: ValueRow, knots: readonly number[], extra: readonly number[] = []): number[] => [
   r.lt,
-  ...knots.map((k) => Math.max(0, r.lt - k)),
+  ...knots.map((k) => Q4(Math.max(0, r.lt - k))),
   ...extra,
 ];
 
@@ -707,9 +715,13 @@ export function fitValueModel(snapshot: Snapshot): ValueModel {
     return { low: low!, high: high!, n: bandRows.length, medianMultiple: err.medianMultiple, meanMultiple: Math.pow(10, err.mean) };
   });
 
-  // The shipped curve on every kept peer, with the knots the page prints.
-  const knots = knotsOf(rows);
-  const fit = fitOn(rows, knots, 'huber');
+  // The shipped curve on every kept peer, with the knots the page prints. The knots and the
+  // coefficients are quantised BEFORE the fit and then re-quantised, so the numbers the evidence
+  // block prints are exactly the numbers the fit used and the numbers every row's derivation
+  // retypes: 10^(intercept + slope × log10_TVL + each hinge) reproduces the row to the dollar.
+  const knots = knotsOf(rows).map(Q4);
+  const raw = fitOn(rows, knots, 'huber');
+  const fit: LinearFit = { ...raw, intercept: Q6(raw.intercept), coef: raw.coef.map(Q6) };
   const supportMaxUsd = Math.max(...rows.map((r) => Math.pow(10, r.y)));
   return {
     fit,
@@ -1693,6 +1705,8 @@ export interface BoardRow {
   // The curve itself is shared, printed once in radar.value; a row keeps only what the
   // page cannot read off the snapshot: its log10 TVL, its no-token age and the cap flag.
   model: { log10_tvl: number; age_years: number | null; capped: boolean };
+  /** 10^(intercept + slope × this row's log10 TVL + each hinge term), from the printed curve. */
+  derivation: string;
   farm: FarmSummary;
   farm_steps: string[];
 }
@@ -1819,6 +1833,25 @@ export function checksumOf(rows: BoardRow[]): string {
   return hash32(JSON.stringify(rows)).toString(16).padStart(8, '0');
 }
 
+/**
+ * One row's arithmetic, spelled out from the published curve: the intercept, the slope times this
+ * row's own log10 TVL, then each hinge times its own distance past the printed knot. Every number
+ * in the string is a published coefficient or a value printed on the row, so 10^(...) with a
+ * calculator lands on the row's if-launch value; the page re-derives all of them and prints the
+ * deviation. No age or category term appears because none survived the held-out gate: the curve
+ * fits TVL alone, and age and category enter only through the odds head, whose score is printed.
+ */
+export function derivationOf(model: ValueModel, lt: number): string {
+  const coef = model.fit.coef;
+  let at = `${model.fit.intercept} + ${coef[0]}×${lt}`;
+  model.knots.forEach((knot, i) => {
+    const c = coef[i + 1] ?? 0;
+    const past = Q4(Math.max(0, lt - knot));
+    at += ` ${c < 0 ? '-' : '+'} ${Math.abs(c)}×${past}`;
+  });
+  return `10^(${at})`;
+}
+
 /** The ranked board: every watchlist row, every clean early row and every clean off-list row. */
 export function buildBoard(snapshot: Snapshot, valueModel: ValueModel = fitValueModel(snapshot), oddsModel: OddsModel = fitOddsModel(snapshot)): BoardRow[] {
   const watch = new Set(snapshot.watchlist);
@@ -1869,7 +1902,9 @@ export function buildBoard(snapshot: Snapshot, valueModel: ValueModel = fitValue
       age_days: s.age,
       implied_value_usd: s.implied,
       if_launch_value_usd: Math.round(s.ifLaunch.valueUsd),
-      token_odds: round4(s.oddsValue),
+      // Printed at full double precision: implied = round(if-launch × this odds), and the page
+      // re-multiplies with exactly this number, so the re-derivation lands on the same dollar.
+      token_odds: s.oddsValue,
       rank_low: Math.min(i + 1, s.range.rankLow),
       rank_high: Math.max(i + 1, s.range.rankHigh),
       range_p10_usd: s.range.p10,
@@ -1877,10 +1912,11 @@ export function buildBoard(snapshot: Snapshot, valueModel: ValueModel = fitValue
       range_p75_usd: s.range.p75,
       range_p90_usd: s.range.p90,
       model: {
-        log10_tvl: round4(Math.log10(Math.max(1, s.p.tvl_usd))),
+        log10_tvl: logTvl(s.p),
         age_years: ageYears(snapshot.as_of, s.p.listed_at) === null ? null : round2(ageYears(snapshot.as_of, s.p.listed_at)!),
         capped: s.ifLaunch.capped,
       },
+      derivation: derivationOf(valueModel, logTvl(s.p)),
       farm: farmSummary(s.farm),
       farm_steps: farmSteps(s.p, s.age, s.farm),
     };
@@ -1896,9 +1932,9 @@ function valueEvidence(snapshot: Snapshot, model: ValueModel): ValueEvidence {
   const multiples = priced.map((p) => p.mcap_usd! / p.tvl_usd).sort((a, b) => a - b);
   return {
     feature_names: model.featureNames,
-    coefficients: model.fit.coef.map(round4),
-    intercept: round4(model.fit.intercept),
-    knots: model.knots.map(round4),
+    coefficients: model.fit.coef.map((c) => c),
+    intercept: model.fit.intercept,
+    knots: model.knots.map((k) => k),
     l2: model.l2,
     loss: model.loss,
     n: model.metrics.n,
