@@ -158,6 +158,71 @@ export function fitHuber(samples: Sample[], groupNames: string[], l2: number, it
   return fit;
 }
 
+/** L1 (median) regression by IRLS: the loss whose residual the miss metric prints. */
+export function fitL1(samples: Sample[], groupNames: string[], l2: number, iterations: number): LinearFit {
+  let fit = fitLinear(samples, groupNames, l2);
+  for (let it = 0; it < iterations; it++) {
+    const residuals = samples.map((s) => Math.abs(s.y - predictLinear(fit, s.x, s.group)));
+    const next = fitLinear(samples, groupNames, l2, residuals.map((r) => 1 / Math.max(2e-3, r)));
+    let change = 0;
+    for (let i = 0; i < fit.coef.length; i++) change = Math.max(change, Math.abs(next.coef[i]! - fit.coef[i]!));
+    fit = next;
+    if (change < 1e-7) break;
+  }
+  return fit;
+}
+
+/** A monotone calibration map: the mean prediction of each block, both axes rising. */
+export interface IsotonicMap {
+  x: number[];
+  y: number[];
+}
+
+/**
+ * Pool-adjacent-violators on (prediction, outcome) pairs sorted by prediction, then a linear
+ * interpolation between the block centres. A monotone map, so the ranking (and AUC) it is applied
+ * to is untouched wherever the map rises.
+ */
+export function fitIsotonic(actual: number[], predicted: number[]): IsotonicMap {
+  const pairs = predicted.map((p, i) => ({ p, y: actual[i]! })).sort((a, b) => a.p - b.p || a.y - b.y);
+  const x: number[] = [];
+  const y: number[] = [];
+  const n: number[] = [];
+  for (const pair of pairs) {
+    x.push(pair.p);
+    y.push(pair.y);
+    n.push(1);
+    while (y.length > 1 && y[y.length - 2]! > y[y.length - 1]!) {
+      const yb = y.pop()!;
+      const xb = x.pop()!;
+      const nb = n.pop()!;
+      const na = n[n.length - 1]!;
+      y[y.length - 1] = (y[y.length - 1]! * na + yb * nb) / (na + nb);
+      x[x.length - 1] = (x[x.length - 1]! * na + xb * nb) / (na + nb);
+      n[n.length - 1] = na + nb;
+    }
+  }
+  return { x, y };
+}
+
+/** The calibrated probability of a raw prediction under a monotone map. */
+export function applyIsotonic(map: IsotonicMap, p: number): number {
+  const { x, y } = map;
+  if (x.length === 0) return p;
+  if (p <= x[0]!) return y[0]!;
+  if (p >= x[x.length - 1]!) return y[y.length - 1]!;
+  let lo = 0;
+  let hi = x.length - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (x[mid]! <= p) lo = mid;
+    else hi = mid;
+  }
+  const span = x[hi]! - x[lo]!;
+  if (span <= 1e-12) return y[hi]!;
+  return y[lo]! + ((p - x[lo]!) / span) * (y[hi]! - y[lo]!);
+}
+
 function sigmoid(z: number): number {
   const t = clamp(z, -30, 30);
   return 1 / (1 + Math.exp(-t));

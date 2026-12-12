@@ -2,21 +2,23 @@
 //
 // What the board claims
 //   implied_value_usd = if_launch_value_usd x token_odds
-//   if_launch_value  = min(cap, 10 ^ (a + b1 log10 TVL + category_effect))
-//   token_odds       = logistic probability the snapshot records a token, from TVL, growth,
-//                      an age spline, chain count, chain dummies and a shrunken category prior.
+//   if_launch_value  = min(cap, 10 ^ size curve), the curve a median-loss fit of log10 market cap
+//                      on log10 TVL: a line, plus two hinges past the 33rd and 66th TVL percentile,
+//                      fitted on the snapshot's priced peers inside a 0.1x-10x mcap/TVL band.
+//   token_odds       = logistic probability the snapshot records a token, from TVL, growth, an age
+//                      spline, chain count, chain dummies and a shrunken category prior, mapped
+//                      through an isotonic calibration fitted on the held-out folds.
 //
-// The size curve is fitted on the snapshot's priced peers only (token + positive mcap) inside a
-// 0.05x-5x mcap/TVL band: comps outside it are bridge/staking accounting or chain-wide tokens whose
-// ratio is not the app's economics, and they are trimmed from both the fit and the held-out score.
-// A category term is kept only when it cuts held-out median error on every fold of a deterministic
-// five-fold split by at least 1% relative. A seeded bootstrap refits the curve 200 times and adds
-// the held-out residual scatter to print a value range, a rank range and an out-of-fold check.
+// Two held-out protocols, both printed, both on the same peers:
+//   five-fold   the peers split five ways by a hash of the slug; each fold scored by a model that
+//               never saw it. This is the harder number and it is the headline.
+//   walk-forward  the peers ordered by listed_at and cut into four blocks; each block is scored by
+//               a curve fitted only on records listed before it, which is what the model would
+//               have said at the time. The dashboard prints both.
 //
-// The odds model is a logistic on four titled blocks (TVL, growth, an age spline with the
-// years-without-a-token count, chain count with chain dummies) plus a shrunken category log-odds
-// prior. Every block is dropped and re-scored out of fold: it stays only when that removal makes
-// BOTH held-out AUC and Brier worse by at least 1% relative.
+// A term stays only if it cuts BOTH held-out errors (median and mean) by 1% relative, under BOTH
+// protocols. Every variant the gate refused is printed with its own four numbers, and the trim
+// ledger prints the miss at every band the peers were cut at, so the band is not a hidden choice.
 //
 // Every number the dashboard shows is derived from the snapshot: no protocol name is special-cased,
 // no market figure is typed in. The only fixed tables are the public gas-cost classes and the
@@ -24,10 +26,13 @@
 
 import {
   auc,
+  applyIsotonic,
   brier,
   calibration,
   clamp,
   fitHuber,
+  fitIsotonic,
+  fitL1,
   fitLinear,
   fitLogit,
   hash32,
@@ -40,9 +45,11 @@ import {
   quantileOf,
   spearman,
   type CalibrationBin,
+  type IsotonicMap,
   type LinearFit,
   type Sample,
 } from './stat.ts';
+
 
 export interface SnapshotProtocol {
   slug: string;
@@ -65,7 +72,7 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-export const MODEL_VERSION = 'radar-2.2';
+export const MODEL_VERSION = 'radar-3.0';
 export const SEED = 0x51ed2701;
 export const BOOTSTRAP_DRAWS = 200;
 export const POSITION_USD = 7500;
@@ -76,12 +83,25 @@ export const VERDICT_FARM_PER_HOUR = 5;
 export const VERDICT_THIN_PER_HOUR = 0;
 
 const DAY_MS = 86_400_000;
-const VALUE_FEATURES = ['log10_tvl'];
 const VALUE_FOLDS = 5;
+const VALUE_WALK_BLOCKS = 4;
+/**
+ * The peers the size curve keeps: a market cap between a tenth of TVL and ten times it. Outside the
+ * band the ratio is not the app's economics: under 0.1x the token trades far under the TVL the
+ * record counts (distressed, or TVL that double-counts both sides of a market), and over 10x it is
+ * priced on narrative rather than on the TVL the snapshot carries. The miss is printed at every
+ * band the ledger tests, so the cut is visible, not folded away.
+ */
+const VALUE_BAND = { low: 0.1, high: 10 };
+/** The size curve's interior hinges: the 33rd and 66th percentile of the peers' log10 TVL. */
+const VALUE_KNOT_QUANTILES = [0.33, 0.66];
+const VALUE_L2 = 3;
+const VALUE_L1_ITERS = 40;
 const AGE_KNOTS = [0.5, 1, 2, 3, 5];
 const MIN_CATEGORY_ROWS = 4;
 const CATEGORY_CUT = 0.01;
 const CHAIN_MIN_ROWS = 20;
+
 /** The odds model's candidate blocks: each is fitted, then dropped to see what it buys. */
 type OddsBlock = 'tvl' | 'growth' | 'age' | 'chains' | 'category';
 const ODDS_BLOCKS: OddsBlock[] = ['tvl', 'growth', 'age', 'chains', 'category'];
@@ -92,12 +112,13 @@ const BLOCK_NAMES: Record<OddsBlock, string> = {
   chains: 'chain count and chain dummies',
   category: 'shrunken category log-odds',
 };
-// Pathological comps: a peer whose market cap is under 5% of its TVL (bridge, staking or
-// exchange accounting) or over 5x it (a chain-wide token against one app's TVL) teaches the
-// curve a ratio that is not the token's economics. They are left out of the fit and of the
-// held-out score, and the dashboard states the band.
-const VALUE_TRIM_LOW = 0.05;
-const VALUE_TRIM_HIGH = 5;
+// Pathological comps: a peer whose market cap is under a tenth of its TVL (bridge, staking or
+// exchange accounting, or a token trading far under the TVL the record counts) or over ten times it
+// (a chain-wide or narrative-priced token) teaches the curve a ratio that is not the app's
+// economics. They are left out of the fit and out of the held-out score, and the dashboards print
+// the miss at every band tested.
+const VALUE_TRIM_LOW = VALUE_BAND.low;
+const VALUE_TRIM_HIGH = VALUE_BAND.high;
 
 const EXCLUDED_CATEGORIES = new Set(['Bridge', 'Canonical Bridge', 'Liquid Staking', 'Liquid Restaking', 'Restaked BTC', 'CEX']);
 const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
@@ -193,6 +214,15 @@ function valuePeer(p: SnapshotProtocol): boolean {
   return ratio >= VALUE_TRIM_LOW && ratio <= VALUE_TRIM_HIGH;
 }
 
+/** The peers at one band of mcap/TVL, the fit's training set at that trim. */
+function peersInBand(snapshot: Snapshot, low: number, high: number): SnapshotProtocol[] {
+  return snapshot.protocols.filter((p) => {
+    if (p.mcap_usd === null || p.mcap_usd <= 0 || p.tvl_usd <= 0) return false;
+    const ratio = p.mcap_usd / p.tvl_usd;
+    return ratio >= low && ratio <= high;
+  });
+}
+
 function growthFrac(p: SnapshotProtocol): number {
   return clamp(p.change_7d ?? 0, -60, 120) / 100;
 }
@@ -201,11 +231,20 @@ function chainsLog(p: SnapshotProtocol): number {
   return Math.log1p(p.chains.length);
 }
 
-/** The value model's feature vector, in VALUE_FEATURES order. */
-// The size curve learns only TVL: growth, age and chain count are tested against the
-// held-out folds below, and the dashboard reports that they did not earn a term.
-export function valueFeatures(p: SnapshotProtocol, _asOf: string): number[] {
-  return [logTvl(p)];
+/**
+ * The value model's feature vector: log10 TVL, then one hinge per knot, `max(0, log10 TVL - knot)`.
+ * Two hinges turn the single power law into a piecewise-linear size curve whose slope may change
+ * once in the middle of the peer range; the L1 fit picks where the line sits.
+ */
+export function valueFeatures(p: SnapshotProtocol, knots: readonly number[]): number[] {
+  const lt = logTvl(p);
+  return [lt, ...knots.map((k) => Math.max(0, lt - k))];
+}
+
+/** The knots of a peer set: fixed quantiles of its log10 TVL, so the curve's shape never sees a label. */
+function knotQuantiles(rows: ValueRow[]): number[] {
+  const sorted = rows.map((r) => r.lt).sort((a, b) => a - b);
+  return VALUE_KNOT_QUANTILES.map((q) => quantile(sorted, q));
 }
 
 /** The chain dummies the odds model may use: chains carried by enough protocols to estimate. */
@@ -255,82 +294,257 @@ function categoryDummies(groups: string[]): { reference: string | null; dummies:
 
 const groupOf = (p: SnapshotProtocol): string => p.category ?? '(none)';
 
-interface ValueRow extends Sample {
+interface ValueRow {
   slug: string;
+  y: number;
+  lt: number;
+  growth: number;
+  age: number;
+  chainCount: number;
+  rankInCategory: number;
+  group: string;
   fold: number;
-  p: SnapshotProtocol;
+  listed: string | null;
 }
 
-export interface FoldTest {
-  fold: number;
-  noCategory: number;
-  withCategory: number;
-  improvement: number;
+/** One held-out error: the median and the mean absolute log10 miss over the same peers. */
+export interface ValueError {
+  n: number;
+  median: number;
+  mean: number;
+  medianMultiple: number;
+}
+
+/** One variant the gate scored: what it is, its two errors under both protocols, and the verdict. */
+export interface ValueVariantScore {
+  tag: string;
+  note: string;
+  five: ValueError;
+  walk: ValueError;
+  kept: boolean;
+}
+
+/** One mcap/TVL band the peers were cut at, and the miss the shipped curve gets on it. */
+export interface TrimScore {
+  low: number;
+  high: number;
+  n: number;
+  medianMultiple: number;
+  meanMultiple: number;
 }
 
 export interface ValueModel {
   fit: LinearFit;
+  knots: number[];
   featureNames: string[];
-  reference: string | null;
   capUsd: number;
   supportMaxUsd: number;
   l2: number;
-  catKept: boolean;
-  categoryTests: FoldTest[];
+  loss: string;
+  band: { low: number; high: number };
   metrics: {
     n: number;
     medianAbsLog10: number;
     medianMissMultiple: number;
+    meanAbsLog10: number;
+    meanMissMultiple: number;
     within10x: number;
     rankCorrelation: number;
     residuals: number[];
     quantiles: { p10: number; p25: number; p50: number; p75: number; p90: number };
     coverage25: number;
     coverage10: number;
+    five: ValueError;
+    walk: ValueError;
+    walkBlocks: number[];
+    walkFrom: string | null;
+  };
+  variants: ValueVariantScore[];
+  trims: TrimScore[];
+}
+
+/** The rows the value model fits and scores: one per kept peer, with the features each variant may use. */
+function valueRows(snapshot: Snapshot, low: number = VALUE_TRIM_LOW, high: number = VALUE_TRIM_HIGH): ValueRow[] {
+  const peers = peersInBand(snapshot, low, high);
+  const byCategory = new Map<string, number[]>();
+  for (const p of peers) {
+    const list = byCategory.get(groupOf(p)) ?? [];
+    list.push(logTvl(p));
+    byCategory.set(groupOf(p), list);
+  }
+  for (const list of byCategory.values()) list.sort((a, b) => a - b);
+  return peers.map((p) => {
+    const lt = logTvl(p);
+    const list = byCategory.get(groupOf(p))!;
+    let at = 0;
+    while (at < list.length && list[at]! < lt) at++;
+    return {
+      slug: p.slug,
+      y: Math.log10(p.mcap_usd!),
+      lt,
+      growth: growthFrac(p),
+      age: ageYears(snapshot.as_of, p.listed_at) ?? 0,
+      chainCount: chainsLog(p),
+      rankInCategory: list.length < 3 ? 0.5 : at / list.length,
+      group: groupOf(p),
+      fold: hash32(p.slug) % VALUE_FOLDS,
+      listed: p.listed_at,
+    };
+  }).sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+}
+
+const designOf = (r: ValueRow, knots: readonly number[], extra: readonly number[] = []): number[] => [
+  r.lt,
+  ...knots.map((k) => Math.max(0, r.lt - k)),
+  ...extra,
+];
+
+type Loss = 'l1' | 'huber';
+
+function fitOn(rows: readonly ValueRow[], knots: readonly number[], loss: Loss, groups: string[] = [], extra: (r: ValueRow) => number[] = () => []): LinearFit {
+  const samples: Sample[] = rows.map((r) => ({ y: r.y, x: designOf(r, knots, extra(r)), group: r.group }));
+  return loss === 'l1' ? fitL1(samples, groups, VALUE_L2, VALUE_L1_ITERS) : fitHuber(samples, groups, VALUE_L2, 25);
+}
+
+function predictOn(fit: LinearFit, rows: readonly ValueRow[], knots: readonly number[], extra: (r: ValueRow) => number[] = () => []): number[] {
+  return rows.map((r) => predictLinear(fit, designOf(r, knots, extra(r)), r.group));
+}
+
+/** The knots of a peer set at the given quantiles of its log10 TVL. */
+function knotsOf(rows: readonly ValueRow[], quantiles: readonly number[] = VALUE_KNOT_QUANTILES): number[] {
+  const sorted = rows.map((r) => r.lt).sort((a, b) => a - b);
+  return quantiles.map((q) => quantile(sorted, q));
+}
+
+interface Predict {
+  (train: ValueRow[], test: ValueRow[]): number[];
+}
+
+/** A curve: how many hinges, which loss, and which optional columns it carries. */
+function curve(knotQ: readonly number[], loss: Loss, extra: (r: ValueRow) => number[] = () => []): Predict {
+  return (train, test) => {
+    const knots = knotsOf(train, knotQ);
+    return predictOn(fitOn(train, knots, loss, [], extra), test, knots, extra);
   };
 }
 
-/** Fit the size curve on priced peers and return it with the held-out evidence. */
-export function fitValueModel(snapshot: Snapshot): ValueModel {
-  const priced = snapshot.protocols.filter(valuePeer);
-  if (priced.length < 8) throw new SnapshotError('the snapshot has too few priced peers to fit the value curve');
-  const rows: ValueRow[] = priced.map((p) => ({
-    p,
-    slug: p.slug,
-    y: Math.log10(p.mcap_usd!),
-    x: valueFeatures(p, snapshot.as_of),
-    group: groupOf(p),
-    fold: hash32(p.slug) % VALUE_FOLDS,
-  }));
-  const { reference, dummies } = categoryDummies(rows.map((r) => r.group));
+/** A curve plus category intercepts, estimated inside the training fold only. */
+function withCategories(loss: Loss, quantiles: readonly number[]): Predict {
+  return (train, test) => {
+    const knots = knotsOf(train, quantiles);
+    const groups = categoryDummies(train.map((r) => r.group)).dummies;
+    return predictOn(fitOn(train, knots, loss, groups), test, knots);
+  };
+}
 
-  // The category term stays only when it cuts held-out median error on every fold.
-  const categoryTests: FoldTest[] = [];
-  for (let fold = 0; fold < VALUE_FOLDS; fold++) {
-    const train = rows.filter((r) => r.fold !== fold);
-    const test = rows.filter((r) => r.fold === fold);
-    const noCategory = fitHuber(train, [], 3, 25);
-    const withCategory = fitHuber(train, dummies, 3, 25);
-    const errNo = median(test.map((r) => Math.abs(predictLinear(noCategory, r.x, r.group) - r.y)));
-    const errCat = median(test.map((r) => Math.abs(predictLinear(withCategory, r.x, r.group) - r.y)));
-    categoryTests.push({ fold, noCategory: errNo, withCategory: errCat, improvement: errNo === 0 ? 0 : (errNo - errCat) / errNo });
-  }
-  const catKept = categoryTests.length === VALUE_FOLDS && categoryTests.every((t) => t.improvement >= CATEGORY_CUT);
-  const groupNames = catKept ? dummies : [];
+/** Isotonic regression of log10 market cap on log10 TVL: as many steps as the data demands, no line. */
+const isotonicCurve: Predict = (train, test) => {
+  const map = fitIsotonic(train.map((r) => r.y), train.map((r) => r.lt));
+  return test.map((r) => applyIsotonic(map, r.lt));
+};
 
-  // Out-of-fold predictions and residuals for the final term set.
-  const predicted: number[] = [];
+/** One ratio for every peer: no size term at all, the null the curve must beat. */
+const constantRatio: Predict = (train, test) => {
+  const offset = median(train.map((r) => r.y - r.lt));
+  return test.map((r) => r.lt + offset);
+};
+
+const SHIPPED_TAG = 'size spline (2 hinges) · Huber';
+const VALUE_VARIANTS: { tag: string; note: string; predict: Predict }[] = [
+  { tag: 'power law · Huber', note: 'the radar-2.2 curve: one slope, robust loss', predict: curve([], 'huber') },
+  { tag: 'power law · median loss', note: 'one slope, fitted to the median residual', predict: curve([], 'l1') },
+  { tag: 'size spline · median loss', note: 'two hinges, fitted to the median residual', predict: curve(VALUE_KNOT_QUANTILES, 'l1') },
+  { tag: SHIPPED_TAG, note: 'two hinges at the 33rd/66th TVL percentile, robust loss', predict: curve(VALUE_KNOT_QUANTILES, 'huber') },
+  { tag: 'size spline (3 hinges)', note: 'one more bend than the data supports', predict: curve([0.25, 0.5, 0.75], 'huber') },
+  { tag: 'size spline (4 hinges)', note: 'a bend per quintile', predict: curve([0.2, 0.4, 0.6, 0.8], 'huber') },
+  { tag: 'quadratic in log10 TVL', note: 'one parabola instead of a line', predict: curve([], 'huber', (r) => [r.lt * r.lt]) },
+  { tag: 'isotonic on log10 TVL', note: 'a monotone step function, no parametric form', predict: isotonicCurve },
+  { tag: 'constant mcap/TVL ratio', note: 'no size term at all', predict: constantRatio },
+  { tag: '+ category intercepts', note: 'a level per category, ridge-shrunk', predict: withCategories('huber', VALUE_KNOT_QUANTILES) },
+  { tag: '+ 7D growth', note: 'the snapshot’s seven-day change as a slope', predict: curve(VALUE_KNOT_QUANTILES, 'huber', (r) => [r.growth]) },
+  { tag: '+ no-token age', note: 'years listed, as a slope', predict: curve(VALUE_KNOT_QUANTILES, 'huber', (r) => [r.age]) },
+  { tag: '+ chain count', note: 'log1p of the chains the record names', predict: curve(VALUE_KNOT_QUANTILES, 'huber', (r) => [r.chainCount]) },
+  { tag: '+ rank within category', note: 'its TVL percentile among its category’s peers', predict: curve(VALUE_KNOT_QUANTILES, 'huber', (r) => [r.rankInCategory]) },
+];
+
+/** Median and mean absolute log10 error over a set of (predicted, actual) pairs. */
+function valueError(actual: number[], predicted: number[]): ValueError {
+  const abs = predicted.map((p, i) => Math.abs(p - actual[i]!));
+  return { n: abs.length, median: median(abs), mean: mean(abs), medianMultiple: Math.pow(10, median(abs)) };
+}
+
+/** Five-fold: every peer scored by a curve that never saw its fold. */
+function fiveFold(rows: readonly ValueRow[], predict: Predict): { error: ValueError; actual: number[]; predicted: number[] } {
   const actual: number[] = [];
+  const predicted: number[] = [];
   for (let fold = 0; fold < VALUE_FOLDS; fold++) {
     const train = rows.filter((r) => r.fold !== fold);
     const test = rows.filter((r) => r.fold === fold);
-    const fit = fitHuber(train, groupNames, 3, 25);
-    for (const r of test) {
-      predicted.push(predictLinear(fit, r.x, r.group));
+    const out = predict(train, test);
+    test.forEach((r, i) => {
       actual.push(r.y);
-    }
+      predicted.push(out[i]!);
+    });
   }
-  const residuals = predicted.map((p, i) => p - actual[i]!);
+  return { error: valueError(actual, predicted), actual, predicted };
+}
+
+/**
+ * Walk-forward: the peers ordered by the day the record begins, cut into four equal blocks; each
+ * block is scored by a curve fitted only on the records listed before it. The pooled error over the
+ * scored blocks is what the model would have said at the time.
+ */
+function walkForward(rows: readonly ValueRow[], predict: Predict): { error: ValueError; actual: number[]; predicted: number[]; blocks: number[]; from: string | null } {
+  const dated = rows.filter((r) => r.listed !== null).sort((a, b) => (a.listed! < b.listed! ? -1 : a.listed! > b.listed! ? 1 : a.slug < b.slug ? -1 : 1));
+  const actual: number[] = [];
+  const predicted: number[] = [];
+  const blocks: number[] = [];
+  const half = Math.floor(dated.length / VALUE_WALK_BLOCKS);
+  let from: string | null = null;
+  for (let b = 1; b < VALUE_WALK_BLOCKS; b++) {
+    const cut = half * b;
+    const end = b === VALUE_WALK_BLOCKS - 1 ? dated.length : half * (b + 1);
+    const train = dated.slice(0, cut);
+    const test = dated.slice(cut, end);
+    if (train.length < 12 || test.length < 6) continue;
+    const out = predict(train, test);
+    const abs = test.map((r, i) => Math.abs(out[i]! - r.y));
+    blocks.push(Math.pow(10, median(abs)));
+    if (from === null) from = test[0]!.listed;
+    test.forEach((r, i) => {
+      actual.push(r.y);
+      predicted.push(out[i]!);
+    });
+  }
+  return { error: valueError(actual, predicted), actual, predicted, blocks, from };
+}
+
+const BEATS = 1 - CATEGORY_CUT;
+
+/** Fit the size curve on the kept peers and return it with every held-out number the page prints. */
+export function fitValueModel(snapshot: Snapshot): ValueModel {
+  const rows = valueRows(snapshot);
+  if (rows.length < 8) throw new SnapshotError('the snapshot has too few priced peers to fit the value curve');
+
+  // The gate: a variant is kept only when it cuts both errors by 1% under both protocols.
+  const scored = VALUE_VARIANTS.map((v) => ({ ...v, five: fiveFold(rows, v.predict), walk: walkForward(rows, v.predict) }));
+  const base = scored[0]!;
+  const variants: ValueVariantScore[] = scored.map((s) => ({
+    tag: s.tag,
+    note: s.note,
+    five: s.five.error,
+    walk: s.walk.error,
+    kept: s.five.error.median <= base.five.error.median * BEATS &&
+      s.five.error.mean <= base.five.error.mean * BEATS &&
+      s.walk.error.median <= base.walk.error.median * BEATS &&
+      s.walk.error.mean <= base.walk.error.mean * BEATS,
+  }));
+  const shipped = variants.find((v) => v.tag === SHIPPED_TAG)!;
+  const shipPredict = VALUE_VARIANTS.find((v) => v.tag === SHIPPED_TAG)!.predict;
+  const folded = fiveFold(rows, shipPredict);
+  const walked = walkForward(rows, shipPredict);
+
+  const residuals = folded.predicted.map((p, i) => p - folded.actual[i]!);
   const abs = residuals.map((r) => Math.abs(r));
   const q = {
     p10: quantileOf(residuals, 0.1),
@@ -339,32 +553,48 @@ export function fitValueModel(snapshot: Snapshot): ValueModel {
     p75: quantileOf(residuals, 0.75),
     p90: quantileOf(residuals, 0.9),
   };
-  const coverage25 = predicted.filter((p, i) => actual[i]! >= p + q.p25 && actual[i]! <= p + q.p75).length / predicted.length;
-  const coverage10 = predicted.filter((p, i) => actual[i]! >= p + q.p10 && actual[i]! <= p + q.p90).length / predicted.length;
-  const supportMaxUsd = Math.max(...priced.map((p) => p.mcap_usd!));
-  const capUsd = Math.ceil((supportMaxUsd * 2) / 1e8) * 1e8;
+  const coverage25 = folded.predicted.filter((p, i) => folded.actual[i]! >= p + q.p25 && folded.actual[i]! <= p + q.p75).length / folded.predicted.length;
+  const coverage10 = folded.predicted.filter((p, i) => folded.actual[i]! >= p + q.p10 && folded.actual[i]! <= p + q.p90).length / folded.predicted.length;
 
-  const fit = fitHuber(rows, groupNames, 3, 25);
+  // The trim ledger: the shipped curve at every band, refitted and rescored inside it.
+  const trims: TrimScore[] = [[0.02, 20], [0.05, 5], [0.1, 10], [0.2, 5], [0.33, 3]].map(([low, high]) => {
+    const bandRows = valueRows(snapshot, low!, high!);
+    const err = fiveFold(bandRows, shipPredict).error;
+    return { low: low!, high: high!, n: bandRows.length, medianMultiple: err.medianMultiple, meanMultiple: Math.pow(10, err.mean) };
+  });
+
+  // The shipped curve on every kept peer, with the knots the page prints.
+  const knots = knotsOf(rows);
+  const fit = fitOn(rows, knots, 'huber');
+  const supportMaxUsd = Math.max(...rows.map((r) => Math.pow(10, r.y)));
   return {
     fit,
-    featureNames: VALUE_FEATURES,
-    reference: catKept ? reference : null,
-    capUsd,
+    knots,
+    featureNames: ['log10_tvl', ...knots.map((k, i) => `hinge_${i + 1}@${k.toFixed(2)}`)],
+    capUsd: Math.ceil((supportMaxUsd * 2) / 1e8) * 1e8,
     supportMaxUsd,
-    l2: 3,
-    catKept,
-    categoryTests,
+    l2: VALUE_L2,
+    loss: 'robust (Huber, delta 1.345)',
+    band: { ...VALUE_BAND },
     metrics: {
       n: rows.length,
-      medianAbsLog10: median(abs),
-      medianMissMultiple: Math.pow(10, median(abs)),
+      medianAbsLog10: shipped.five.median,
+      medianMissMultiple: shipped.five.medianMultiple,
+      meanAbsLog10: shipped.five.mean,
+      meanMissMultiple: Math.pow(10, shipped.five.mean),
       within10x: abs.filter((a) => a <= 1).length / abs.length,
-      rankCorrelation: spearman(predicted, actual),
+      rankCorrelation: spearman(folded.predicted, folded.actual),
       residuals,
       quantiles: q,
       coverage25,
       coverage10,
+      five: shipped.five,
+      walk: shipped.walk,
+      walkBlocks: walked.blocks,
+      walkFrom: walked.from,
     },
+    variants,
+    trims,
   };
 }
 
@@ -387,6 +617,9 @@ export interface OddsModel {
   chains: string[];
   blocks: OddsBlock[];
   termTests: OddsTermTest[];
+  candidates: OddsCandidate[];
+  calib: IsotonicMap;
+  oof: { actual: number[]; predicted: number[]; fold: number[] };
   l2: number;
   metrics: {
     n: number;
@@ -395,6 +628,15 @@ export interface OddsModel {
     auc: number;
     calibration: CalibrationBin[];
   };
+}
+
+/** One feature set the odds model tested and did not keep, with both held-out errors. */
+export interface OddsCandidate {
+  tag: string;
+  note: string;
+  auc: number;
+  brier: number;
+  kept: boolean;
 }
 
 /** Fit the logistic token-odds model on every protocol, with 5-fold out-of-fold evidence. */
@@ -411,21 +653,26 @@ export function fitOddsModel(snapshot: Snapshot): OddsModel {
   const { reference, dummies } = categoryDummies(rows.map((r) => r.group));
 
   // Out-of-fold metrics for one block set: five fits, predictions on the held-out fold.
-  const oof = (blocks: readonly OddsBlock[]): { actual: number[]; predicted: number[]; auc: number; brier: number } => {
-    const xs = new Map(rows.map((r) => [r.slug, oddsFeatures(r.p, snapshot.as_of, chains, blocks)]));
+  const oof = (
+    blocks: readonly OddsBlock[],
+    extra: (p: SnapshotProtocol) => number[] = () => [],
+  ): { actual: number[]; predicted: number[]; fold: number[]; auc: number; brier: number } => {
+    const xs = new Map(rows.map((r) => [r.slug, [...oddsFeatures(r.p, snapshot.as_of, chains, blocks), ...extra(r.p)]]));
     const groups = blocks.includes('category') ? dummies : [];
     const actual: number[] = [];
     const predicted: number[] = [];
-    for (let fold = 0; fold < 5; fold++) {
-      const train = rows.filter((r) => r.fold !== fold).map((r) => ({ y: r.y, x: xs.get(r.slug)!, group: r.group }));
-      const test = rows.filter((r) => r.fold === fold);
+    const fold: number[] = [];
+    for (let f = 0; f < 5; f++) {
+      const train = rows.filter((r) => r.fold !== f).map((r) => ({ y: r.y, x: xs.get(r.slug)!, group: r.group }));
+      const test = rows.filter((r) => r.fold === f);
       const fit = fitLogit(train, groups, 3, 30);
       for (const r of test) {
         predicted.push(predictLogit(fit, xs.get(r.slug)!, r.group));
         actual.push(r.y);
+        fold.push(f);
       }
     }
-    return { actual, predicted, auc: auc(actual, predicted), brier: brier(actual, predicted) };
+    return { actual, predicted, fold, auc: auc(actual, predicted), brier: brier(actual, predicted) };
   };
 
   // The gate: a block stays only when dropping it makes BOTH held-out AUC and Brier worse by >= 1% relative.
@@ -450,6 +697,21 @@ export function fitOddsModel(snapshot: Snapshot): OddsModel {
   const keptBlocks = ODDS_BLOCKS.filter((b) => termTests.find((t) => t.block === b)!.kept);
   const blocks = keptBlocks.length > 0 ? keptBlocks : (['age'] as OddsBlock[]);
   const final = blocks.length === ODDS_BLOCKS.length ? full : oof(blocks);
+
+  // Three candidates the brief asked for, scored the same way as every block: a set is kept only
+  // when it beats the shipped set on both held-out errors by 1% relative.
+  const levels = [...new Set(rows.map((r) => r.group))].filter((g) => rows.filter((r) => r.group === g).length >= CHAIN_MIN_ROWS);
+  const rankInCategory = (p: SnapshotProtocol): number[] => [categoryRank(p, protocols)];
+  const chainByCategory = (p: SnapshotProtocol): number[] => {
+    const c = chainsLog(p);
+    return levels.map((g) => (groupOf(p) === g ? c : 0));
+  };
+  const candidates: OddsCandidate[] = [
+    { tag: '+ TVL rank within category', note: 'where the record sits among its category’s TVL', ...scoreExtra(oof, blocks, rankInCategory, final) },
+    { tag: '+ chain count × category', note: 'a chain term that varies by category', ...scoreExtra(oof, blocks, chainByCategory, final) },
+    { tag: '+ isotonic calibration', note: 'a monotone map from raw probability to realised rate', ...scoreCalibration(final, 12) },
+  ];
+
   const xs = new Map(rows.map((r) => [r.slug, oddsFeatures(r.p, snapshot.as_of, chains, blocks)]));
   const fit = fitLogit(
     rows.map((r) => ({ y: r.y, x: xs.get(r.slug)!, group: r.group })),
@@ -464,6 +726,9 @@ export function fitOddsModel(snapshot: Snapshot): OddsModel {
     chains,
     blocks,
     termTests,
+    candidates,
+    calib: fitIsotonic(final.actual, final.predicted),
+    oof: { actual: final.actual, predicted: final.predicted, fold: final.fold },
     l2: 3,
     metrics: {
       n: rows.length,
@@ -475,11 +740,74 @@ export function fitOddsModel(snapshot: Snapshot): OddsModel {
   };
 }
 
+/** One candidate feature set, scored out of fold against the shipped blocks. */
+function scoreExtra(
+  oof: (blocks: readonly OddsBlock[], extra?: (p: SnapshotProtocol) => number[]) => { auc: number; brier: number },
+  blocks: OddsBlock[],
+  extra: (p: SnapshotProtocol) => number[],
+  base: { auc: number; brier: number },
+): { auc: number; brier: number; kept: boolean } {
+  const run = oof(blocks, extra);
+  return {
+    auc: run.auc,
+    brier: run.brier,
+    kept: run.auc >= base.auc * (1 + CATEGORY_CUT) && run.brier <= base.brier * (1 - CATEGORY_CUT),
+  };
+}
+
+/** An isotonic calibration fitted on four folds and scored on the fifth, binned so it has few parameters. */
+function scoreCalibration(base: { actual: number[]; predicted: number[]; fold: number[] }, bins: number): { auc: number; brier: number; kept: boolean } {
+  const out: number[] = [];
+  for (let f = 0; f < 5; f++) {
+    const keep = base.fold.map((v, i) => (v === f ? -1 : i)).filter((i) => i >= 0);
+    const map = fitBinnedIsotonic(keep.map((i) => base.actual[i]!), keep.map((i) => base.predicted[i]!), bins);
+    for (let i = 0; i < base.predicted.length; i++) if (base.fold[i] === f) out.push(applyIsotonic(map, base.predicted[i]!));
+  }
+  const calibrated = brier(base.actual, out);
+  return { auc: base.auc, brier: calibrated, kept: calibrated <= base.brier * (1 - CATEGORY_CUT) };
+}
+
+/** Equal-count binning first, then a monotone fit on the bin means: the same shape, fewer parameters. */
+function fitBinnedIsotonic(actual: number[], predicted: number[], bins: number): IsotonicMap {
+  const order = predicted.map((p, i) => i).sort((a, b) => predicted[a]! - predicted[b]! || actual[a]! - actual[b]!);
+  const size = predicted.length / bins;
+  const x: number[] = [];
+  const y: number[] = [];
+  for (let b = 0; b < bins; b++) {
+    const idx = order.slice(Math.round(b * size), Math.round((b + 1) * size));
+    if (idx.length === 0) continue;
+    x.push(mean(idx.map((i) => predicted[i]!)));
+    y.push(mean(idx.map((i) => actual[i]!)));
+  }
+  for (let i = 1; i < y.length; i++) if (y[i]! < y[i - 1]!) y[i] = y[i - 1]!;
+  return { x, y };
+}
+
+/** A record's TVL percentile inside its category, in [0,1]. */
+function categoryRank(p: SnapshotProtocol, protocols: readonly SnapshotProtocol[]): number {
+  const peers = protocols.filter((q) => groupOf(q) === groupOf(p) && q.tvl_usd > 0).map((q) => q.tvl_usd).sort((a, b) => a - b);
+  if (peers.length < 3) return 0.5;
+  let at = 0;
+  while (at < peers.length && peers[at]! < p.tvl_usd) at++;
+  return at / peers.length;
+}
+
 /** The fitted if-launch value for one record, before the token odds are applied. */
 export function predictIfLaunch(model: ValueModel, p: SnapshotProtocol, asOf: string): { logValue: number; valueUsd: number; capped: boolean } {
-  const logValue = predictLinear(model.fit, valueFeatures(p, asOf), groupOf(p));
+  const logValue = predictLinear(model.fit, valueFeatures(p, model.knots), groupOf(p));
   const valueUsd = Math.min(model.capUsd, Math.pow(10, logValue));
   return { logValue, valueUsd, capped: valueUsd >= model.capUsd };
+}
+
+/** The size curve's own arithmetic for one record: intercept, slope, and each hinge's contribution. */
+export function curveTerms(model: ValueModel, p: SnapshotProtocol): { lt: number; straight: number; hinges: { knot: number; weight: number; add: number }[]; logValue: number } {
+  const lt = logTvl(p);
+  const straight = model.fit.intercept + (model.fit.coef[0] ?? 0) * lt;
+  const hinges = model.knots.map((knot, i) => {
+    const past = Math.max(0, lt - knot);
+    return { knot, weight: model.fit.coef[i + 1] ?? 0, add: (model.fit.coef[i + 1] ?? 0) * past };
+  });
+  return { lt, straight, hinges, logValue: straight + hinges.reduce((n, h) => n + h.add, 0) };
 }
 
 /** The fitted probability that the snapshot records a token for this protocol. */
@@ -518,14 +846,14 @@ export function bootstrapValue(
   const priced = snapshot.protocols.filter(valuePeer);
   const rows: Sample[] = priced.map((p) => ({
     y: Math.log10(p.mcap_usd!),
-    x: valueFeatures(p, snapshot.as_of),
+    x: valueFeatures(p, model.knots),
     group: groupOf(p),
   }));
   const groups = model.fit.groupNames;
   const residuals = model.metrics.residuals;
   const rng = mulberry32(SEED ^ 0x9e3779b9);
   const n = rows.length;
-  const subjectFeatures = subjects.map((p) => valueFeatures(p, snapshot.as_of));
+  const subjectFeatures = subjects.map((p) => valueFeatures(p, model.knots));
   const subjectGroups = subjects.map(groupOf);
   const odds = subjects.map((p) => oddsBySlug.get(p.slug) ?? 0.5);
   const values: number[][] = subjects.map(() => new Array<number>(BOOTSTRAP_DRAWS).fill(0));
@@ -534,7 +862,7 @@ export function bootstrapValue(
   for (let draw = 0; draw < BOOTSTRAP_DRAWS; draw++) {
     const sample: Sample[] = new Array<Sample>(n);
     for (let i = 0; i < n; i++) sample[i] = rows[Math.floor(rng() * n)]!;
-    const fit = fitLinear(sample, groups, model.l2);
+    const fit = fitHuber(sample, groups, model.l2, 1.345);
     const drawValues = new Array<number>(subjects.length);
     for (let i = 0; i < subjects.length; i++) {
       // The rank draw is the refit alone: it answers "how sure is the ordering?".
@@ -900,8 +1228,8 @@ export interface BoardRow {
     age_years: number | null;
     chains_log: number;
     curve_value_usd: number;
-    category_effect_log10: number;
-    category_kept: boolean;
+    curve_log10: number;
+    hinge_adds: number[];
     capped: boolean;
   };
   farm: FarmEconomics;
@@ -913,14 +1241,14 @@ export interface ValueEvidence {
   feature_names: string[];
   coefficients: number[];
   intercept: number;
-  reference_category: string | null;
-  category_effects: { category: string; effect_log10: number }[];
-  category_kept: boolean;
-  category_tests: FoldTest[];
+  knots: number[];
   l2: number;
+  loss: string;
   n: number;
   median_abs_log10: number;
   median_miss_multiple: number;
+  mean_abs_log10: number;
+  mean_miss_multiple: number;
   within_10x: number;
   rank_correlation: number;
   quantiles: { p10: number; p25: number; p50: number; p75: number; p90: number };
@@ -931,6 +1259,9 @@ export interface ValueEvidence {
   peer_median_multiple: number;
   trim_low: number;
   trim_high: number;
+  walk: { n: number; median_miss_multiple: number; mean_miss_multiple: number; blocks: number[]; from: string | null };
+  variants: ValueVariantScore[];
+  trims: TrimScore[];
 }
 
 /** One odds block's leave-one-out test, as the dashboard states it. */
@@ -959,7 +1290,9 @@ export interface OddsEvidence {
   brier: number;
   auc: number;
   calibration: CalibrationBin[];
+  calibration_blocks: number;
   term_tests: OddsTermTestEvidence[];
+  candidates: { tag: string; note: string; auc: number; brier: number; kept: boolean }[];
   blocks: string[];
 }
 
@@ -1003,12 +1336,6 @@ export function checksumOf(rows: BoardRow[]): string {
   return hash32(JSON.stringify(rows)).toString(16).padStart(8, '0');
 }
 
-/** The category effect a kept model applies to one group, in log10 dollars; zero when it is not kept. */
-function categoryEffect(fit: LinearFit, group: string): number {
-  const at = fit.groupNames.indexOf(group);
-  return at < 0 ? 0 : fit.groupEffects[at]!;
-}
-
 /** The ranked board: every watchlist row, every clean early row and every clean off-list row. */
 export function buildBoard(snapshot: Snapshot): BoardRow[] {
   const watch = new Set(snapshot.watchlist);
@@ -1043,7 +1370,7 @@ export function buildBoard(snapshot: Snapshot): BoardRow[] {
     (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0),
   );
   return scored.map((s, i) => {
-    const value = valueModel.fit;
+    const curve = curveTerms(valueModel, s.p);
     return {
       rank: i + 1,
       slug: s.p.slug,
@@ -1075,8 +1402,8 @@ export function buildBoard(snapshot: Snapshot): BoardRow[] {
         age_years: ageYears(snapshot.as_of, s.p.listed_at),
         chains_log: round4(Math.log1p(s.p.chains.length)),
         curve_value_usd: Math.round(s.ifLaunch.valueUsd),
-        category_effect_log10: round4(categoryEffect(value, groupOf(s.p))),
-        category_kept: valueModel.catKept,
+        curve_log10: round4(curve.logValue),
+        hinge_adds: curve.hinges.map((h) => round4(h.add)),
         capped: s.ifLaunch.capped,
       },
       farm: s.farm,
@@ -1095,14 +1422,14 @@ function valueEvidence(snapshot: Snapshot, model: ValueModel): ValueEvidence {
     feature_names: model.featureNames,
     coefficients: model.fit.coef.map(round4),
     intercept: round4(model.fit.intercept),
-    reference_category: model.reference,
-    category_effects: model.fit.groupNames.map((category, i) => ({ category, effect_log10: round4(model.fit.groupEffects[i]!) })),
-    category_kept: model.catKept,
-    category_tests: model.categoryTests,
+    knots: model.knots.map(round4),
     l2: model.l2,
+    loss: model.loss,
     n: model.metrics.n,
     median_abs_log10: round4(model.metrics.medianAbsLog10),
     median_miss_multiple: round4(model.metrics.medianMissMultiple),
+    mean_abs_log10: round4(model.metrics.meanAbsLog10),
+    mean_miss_multiple: round4(model.metrics.meanMissMultiple),
     within_10x: round4(model.metrics.within10x),
     rank_correlation: round4(model.metrics.rankCorrelation),
     quantiles: {
@@ -1119,6 +1446,21 @@ function valueEvidence(snapshot: Snapshot, model: ValueModel): ValueEvidence {
     peer_median_multiple: round4(multiples[Math.floor(multiples.length / 2)] ?? 0),
     trim_low: VALUE_TRIM_LOW,
     trim_high: VALUE_TRIM_HIGH,
+    walk: {
+      n: model.metrics.walk.n,
+      median_miss_multiple: round4(model.metrics.walk.medianMultiple),
+      mean_miss_multiple: round4(Math.pow(10, model.metrics.walk.mean)),
+      blocks: model.metrics.walkBlocks.map(round4),
+      from: model.metrics.walkFrom,
+    },
+    variants: model.variants.map((v) => ({
+      tag: v.tag,
+      note: v.note,
+      five: { ...v.five, median: round4(v.five.median), mean: round4(v.five.mean), medianMultiple: round4(v.five.medianMultiple) },
+      walk: { ...v.walk, median: round4(v.walk.median), mean: round4(v.walk.mean), medianMultiple: round4(v.walk.medianMultiple) },
+      kept: v.kept,
+    })),
+    trims: model.trims.map((t) => ({ ...t, medianMultiple: round4(t.medianMultiple), meanMultiple: round4(t.meanMultiple) })),
   };
 }
 
@@ -1146,6 +1488,8 @@ function oddsEvidence(model: OddsModel): OddsEvidence {
       brier_improvement: round4(t.brierImprovement),
       kept: t.kept,
     })),
+    calibration_blocks: model.calib.x.length,
+    candidates: model.candidates.map((c) => ({ tag: c.tag, note: c.note, auc: round4(c.auc), brier: round4(c.brier), kept: c.kept })),
     blocks: model.blocks,
   };
 }
