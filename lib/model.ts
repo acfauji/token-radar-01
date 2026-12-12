@@ -6,10 +6,17 @@
 //   token_odds       = logistic probability the snapshot records a token, from TVL, growth,
 //                      an age spline, chain count, chain dummies and a shrunken category prior.
 //
-// The size curve is fitted on the snapshot's priced peers only (token + positive mcap). The
-// category term is kept only when it cuts held-out median error on every fold of a deterministic
+// The size curve is fitted on the snapshot's priced peers only (token + positive mcap) inside a
+// 0.05x-5x mcap/TVL band: comps outside it are bridge/staking accounting or chain-wide tokens whose
+// ratio is not the app's economics, and they are trimmed from both the fit and the held-out score.
+// A category term is kept only when it cuts held-out median error on every fold of a deterministic
 // five-fold split by at least 1% relative. A seeded bootstrap refits the curve 200 times and adds
 // the held-out residual scatter to print a value range, a rank range and an out-of-fold check.
+//
+// The odds model is a logistic on four titled blocks (TVL, growth, an age spline with the
+// years-without-a-token count, chain count with chain dummies) plus a shrunken category log-odds
+// prior. Every block is dropped and re-scored out of fold: it stays only when that removal makes
+// BOTH held-out AUC and Brier worse by at least 1% relative.
 //
 // Every number the dashboard shows is derived from the snapshot: no protocol name is special-cased,
 // no market figure is typed in. The only fixed tables are the public gas-cost classes and the
@@ -72,14 +79,25 @@ const DAY_MS = 86_400_000;
 const VALUE_FEATURES = ['log10_tvl'];
 const VALUE_FOLDS = 5;
 const AGE_KNOTS = [0.5, 1, 2, 3, 5];
-const ODDS_FEATURES = [
-  'log10_tvl', 'log10_tvl_sq', 'growth_frac', 'age_years',
-  'age_hinge_0.5', 'age_hinge_1', 'age_hinge_2', 'age_hinge_3', 'age_hinge_5',
-  'chains_log', 'age_unknown',
-];
 const MIN_CATEGORY_ROWS = 4;
 const CATEGORY_CUT = 0.01;
-const CHAIN_MIN_ROWS = 60;
+const CHAIN_MIN_ROWS = 20;
+/** The odds model's candidate blocks: each is fitted, then dropped to see what it buys. */
+type OddsBlock = 'tvl' | 'growth' | 'age' | 'chains' | 'category';
+const ODDS_BLOCKS: OddsBlock[] = ['tvl', 'growth', 'age', 'chains', 'category'];
+const BLOCK_NAMES: Record<OddsBlock, string> = {
+  tvl: 'TVL and its square',
+  growth: '7D growth',
+  age: 'years without a token (age spline)',
+  chains: 'chain count and chain dummies',
+  category: 'shrunken category log-odds',
+};
+// Pathological comps: a peer whose market cap is under 5% of its TVL (bridge, staking or
+// exchange accounting) or over 5x it (a chain-wide token against one app's TVL) teaches the
+// curve a ratio that is not the token's economics. They are left out of the fit and of the
+// held-out score, and the dashboard states the band.
+const VALUE_TRIM_LOW = 0.05;
+const VALUE_TRIM_HIGH = 5;
 
 const EXCLUDED_CATEGORIES = new Set(['Bridge', 'Canonical Bridge', 'Liquid Staking', 'Liquid Restaking', 'Restaked BTC', 'CEX']);
 const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
@@ -168,6 +186,13 @@ function logTvl(p: SnapshotProtocol): number {
   return Math.log10(Math.max(1, p.tvl_usd));
 }
 
+/** Whether a record is a peer the size curve fits and scores: a token, a positive TVL and a sane mcap/TVL ratio. */
+function valuePeer(p: SnapshotProtocol): boolean {
+  if (p.mcap_usd === null || p.mcap_usd <= 0 || p.tvl_usd <= 0) return false;
+  const ratio = p.mcap_usd / p.tvl_usd;
+  return ratio >= VALUE_TRIM_LOW && ratio <= VALUE_TRIM_HIGH;
+}
+
 function growthFrac(p: SnapshotProtocol): number {
   return clamp(p.change_7d ?? 0, -60, 120) / 100;
 }
@@ -193,15 +218,28 @@ function chainBasis(protocols: SnapshotProtocol[]): string[] {
     .map(([c]) => c);
 }
 
-/** The odds model's feature vector: linear terms, an age spline, then chain dummies. */
-function oddsFeatures(p: SnapshotProtocol, asOf: string, chains: string[]): number[] {
+/** The odds model's feature vector: the titled blocks that survived the gate, in a fixed order. */
+function oddsFeatures(p: SnapshotProtocol, asOf: string, chains: string[], blocks: readonly OddsBlock[]): number[] {
+  const has = (b: OddsBlock): boolean => blocks.includes(b);
   const lt = logTvl(p);
   const age = ageYears(asOf, p.listed_at) ?? 0;
-  const hinges = AGE_KNOTS.map((k) => Math.max(0, age - k));
-  return [
-    lt, lt * lt, growthFrac(p), age, ...hinges, chainsLog(p), p.listed_at === null ? 1 : 0,
-    ...chains.map((c) => (p.chains.includes(c) ? 1 : 0)),
-  ];
+  const x: number[] = [];
+  if (has('tvl')) x.push(lt, lt * lt);
+  if (has('growth')) x.push(growthFrac(p));
+  if (has('age')) x.push(age, ...AGE_KNOTS.map((k) => Math.max(0, age - k)), p.listed_at === null ? 1 : 0);
+  if (has('chains')) x.push(chainsLog(p), ...chains.map((c) => (p.chains.includes(c) ? 1 : 0)));
+  return x;
+}
+
+/** The name of every odds feature, in oddsFeatures order. */
+function oddsFeatureNames(chains: string[], blocks: readonly OddsBlock[]): string[] {
+  const has = (b: OddsBlock): boolean => blocks.includes(b);
+  const names: string[] = [];
+  if (has('tvl')) names.push('log10_tvl', 'log10_tvl_sq');
+  if (has('growth')) names.push('growth_frac');
+  if (has('age')) names.push('age_years', ...AGE_KNOTS.map((k) => `age_hinge_${k}`), 'age_unknown');
+  if (has('chains')) names.push('chains_log', ...chains.map((c) => `chain:${c}`));
+  return names;
 }
 
 /** The category dummies for a training set: every category with enough rows, minus the reference. */
@@ -254,7 +292,7 @@ export interface ValueModel {
 
 /** Fit the size curve on priced peers and return it with the held-out evidence. */
 export function fitValueModel(snapshot: Snapshot): ValueModel {
-  const priced = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
+  const priced = snapshot.protocols.filter(valuePeer);
   if (priced.length < 8) throw new SnapshotError('the snapshot has too few priced peers to fit the value curve');
   const rows: ValueRow[] = priced.map((p) => ({
     p,
@@ -330,10 +368,16 @@ export function fitValueModel(snapshot: Snapshot): ValueModel {
   };
 }
 
-interface OddsRow extends Sample {
-  slug: string;
-  fold: number;
-  p: SnapshotProtocol;
+export interface OddsTermTest {
+  block: OddsBlock;
+  label: string;
+  withAuc: number;
+  withoutAuc: number;
+  withBrier: number;
+  withoutBrier: number;
+  aucImprovement: number;
+  brierImprovement: number;
+  kept: boolean;
 }
 
 export interface OddsModel {
@@ -341,6 +385,8 @@ export interface OddsModel {
   featureNames: string[];
   reference: string | null;
   chains: string[];
+  blocks: OddsBlock[];
+  termTests: OddsTermTest[];
   l2: number;
   metrics: {
     n: number;
@@ -355,39 +401,76 @@ export interface OddsModel {
 export function fitOddsModel(snapshot: Snapshot): OddsModel {
   const protocols = snapshot.protocols.filter((p) => p.tvl_usd > 0);
   const chains = chainBasis(protocols);
-  const rows: OddsRow[] = protocols.map((p) => ({
+  const rows = protocols.map((p) => ({
     p,
     slug: p.slug,
     y: p.symbol !== null || p.gecko_id !== null ? 1 : 0,
-    x: oddsFeatures(p, snapshot.as_of, chains),
     group: groupOf(p),
     fold: hash32(`${p.slug}:odds`) % 5,
   }));
   const { reference, dummies } = categoryDummies(rows.map((r) => r.group));
-  const actual: number[] = [];
-  const predicted: number[] = [];
-  for (let fold = 0; fold < 5; fold++) {
-    const train = rows.filter((r) => r.fold !== fold);
-    const test = rows.filter((r) => r.fold === fold);
-    const fit = fitLogit(train, dummies, 3, 30);
-    for (const r of test) {
-      predicted.push(predictLogit(fit, r.x, r.group));
-      actual.push(r.y);
+
+  // Out-of-fold metrics for one block set: five fits, predictions on the held-out fold.
+  const oof = (blocks: readonly OddsBlock[]): { actual: number[]; predicted: number[]; auc: number; brier: number } => {
+    const xs = new Map(rows.map((r) => [r.slug, oddsFeatures(r.p, snapshot.as_of, chains, blocks)]));
+    const groups = blocks.includes('category') ? dummies : [];
+    const actual: number[] = [];
+    const predicted: number[] = [];
+    for (let fold = 0; fold < 5; fold++) {
+      const train = rows.filter((r) => r.fold !== fold).map((r) => ({ y: r.y, x: xs.get(r.slug)!, group: r.group }));
+      const test = rows.filter((r) => r.fold === fold);
+      const fit = fitLogit(train, groups, 3, 30);
+      for (const r of test) {
+        predicted.push(predictLogit(fit, xs.get(r.slug)!, r.group));
+        actual.push(r.y);
+      }
     }
+    return { actual, predicted, auc: auc(actual, predicted), brier: brier(actual, predicted) };
+  };
+
+  // The gate: a block stays only when dropping it makes BOTH held-out AUC and Brier worse by >= 1% relative.
+  const full = oof(ODDS_BLOCKS);
+  const termTests: OddsTermTest[] = [];
+  for (const block of ODDS_BLOCKS) {
+    const without = oof(ODDS_BLOCKS.filter((b) => b !== block));
+    const aucImprovement = full.auc === 0 ? 0 : (full.auc - without.auc) / full.auc;
+    const brierImprovement = full.brier === 0 ? 0 : (without.brier - full.brier) / full.brier;
+    termTests.push({
+      block,
+      label: BLOCK_NAMES[block],
+      withAuc: full.auc,
+      withoutAuc: without.auc,
+      withBrier: full.brier,
+      withoutBrier: without.brier,
+      aucImprovement,
+      brierImprovement,
+      kept: aucImprovement >= CATEGORY_CUT && brierImprovement >= CATEGORY_CUT,
+    });
   }
-  const fit = fitLogit(rows, dummies, 3, 30);
+  const keptBlocks = ODDS_BLOCKS.filter((b) => termTests.find((t) => t.block === b)!.kept);
+  const blocks = keptBlocks.length > 0 ? keptBlocks : (['age'] as OddsBlock[]);
+  const final = blocks.length === ODDS_BLOCKS.length ? full : oof(blocks);
+  const xs = new Map(rows.map((r) => [r.slug, oddsFeatures(r.p, snapshot.as_of, chains, blocks)]));
+  const fit = fitLogit(
+    rows.map((r) => ({ y: r.y, x: xs.get(r.slug)!, group: r.group })),
+    blocks.includes('category') ? dummies : [],
+    3,
+    30,
+  );
   return {
     fit,
-    featureNames: [...ODDS_FEATURES, ...chains.map((c) => `chain:${c}`)],
-    reference,
+    featureNames: oddsFeatureNames(chains, blocks),
+    reference: blocks.includes('category') ? reference : null,
     chains,
+    blocks,
+    termTests,
     l2: 3,
     metrics: {
       n: rows.length,
       positives: rows.filter((r) => r.y === 1).length,
-      brier: brier(actual, predicted),
-      auc: auc(actual, predicted),
-      calibration: calibration(actual, predicted, 10),
+      brier: final.brier,
+      auc: final.auc,
+      calibration: calibration(final.actual, final.predicted, 10),
     },
   };
 }
@@ -401,7 +484,7 @@ export function predictIfLaunch(model: ValueModel, p: SnapshotProtocol, asOf: st
 
 /** The fitted probability that the snapshot records a token for this protocol. */
 export function predictOdds(model: OddsModel, p: SnapshotProtocol, asOf: string): number {
-  return clamp(predictLogit(model.fit, oddsFeatures(p, asOf, model.chains), groupOf(p)), 0.0001, 0.9999);
+  return clamp(predictLogit(model.fit, oddsFeatures(p, asOf, model.chains, model.blocks), groupOf(p)), 0.0001, 0.9999);
 }
 
 export interface ValueRange {
@@ -432,7 +515,7 @@ export function bootstrapValue(
   subjects: SnapshotProtocol[],
   oddsBySlug: Map<string, number>,
 ): BootstrapResult {
-  const priced = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
+  const priced = snapshot.protocols.filter(valuePeer);
   const rows: Sample[] = priced.map((p) => ({
     y: Math.log10(p.mcap_usd!),
     x: valueFeatures(p, snapshot.as_of),
@@ -846,6 +929,21 @@ export interface ValueEvidence {
   cap_usd: number;
   support_max_usd: number;
   peer_median_multiple: number;
+  trim_low: number;
+  trim_high: number;
+}
+
+/** One odds block's leave-one-out test, as the dashboard states it. */
+export interface OddsTermTestEvidence {
+  block: string;
+  label: string;
+  with_auc: number;
+  without_auc: number;
+  with_brier: number;
+  without_brier: number;
+  auc_improvement: number;
+  brier_improvement: number;
+  kept: boolean;
 }
 
 /** The odds model's evidence, including the calibration table the detail view draws. */
@@ -861,6 +959,8 @@ export interface OddsEvidence {
   brier: number;
   auc: number;
   calibration: CalibrationBin[];
+  term_tests: OddsTermTestEvidence[];
+  blocks: string[];
 }
 
 /** Everything the dashboard renders, from the same board the gate reads. */
@@ -989,7 +1089,7 @@ const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
 
 /** The evidence objects, drawn from the fitted models. */
 function valueEvidence(snapshot: Snapshot, model: ValueModel): ValueEvidence {
-  const priced = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
+  const priced = snapshot.protocols.filter(valuePeer);
   const multiples = priced.map((p) => p.mcap_usd! / p.tvl_usd).sort((a, b) => a - b);
   return {
     feature_names: model.featureNames,
@@ -1017,6 +1117,8 @@ function valueEvidence(snapshot: Snapshot, model: ValueModel): ValueEvidence {
     cap_usd: model.capUsd,
     support_max_usd: model.supportMaxUsd,
     peer_median_multiple: round4(multiples[Math.floor(multiples.length / 2)] ?? 0),
+    trim_low: VALUE_TRIM_LOW,
+    trim_high: VALUE_TRIM_HIGH,
   };
 }
 
@@ -1033,6 +1135,18 @@ function oddsEvidence(model: OddsModel): OddsEvidence {
     brier: round4(model.metrics.brier),
     auc: round4(model.metrics.auc),
     calibration: model.metrics.calibration.map((b) => ({ n: b.n, predicted: round4(b.predicted), actual: round4(b.actual) })),
+    term_tests: model.termTests.map((t) => ({
+      block: t.block,
+      label: t.label,
+      with_auc: round4(t.withAuc),
+      without_auc: round4(t.withoutAuc),
+      with_brier: round4(t.withBrier),
+      without_brier: round4(t.withoutBrier),
+      auc_improvement: round4(t.aucImprovement),
+      brier_improvement: round4(t.brierImprovement),
+      kept: t.kept,
+    })),
+    blocks: model.blocks,
   };
 }
 

@@ -32,7 +32,7 @@
   function pct(v, d) { return (v * 100).toFixed(d == null ? 1 : d) + '%'; }
   function signed(v) { return (v > 0 ? '+' : '') + v.toFixed(1) + '%'; }
   function age(days) {
-    if (days == null) return '—';
+    if (days == null) return 'n/a';
     return days >= 365 ? (days / 365).toFixed(1) + 'y' : Math.round(days) + 'd';
   }
   function fnv(str) {
@@ -110,7 +110,7 @@
       kpi('Range holds', pct(D.value.coverage_25, 0), 'P25–75 · P10–90 ' + pct(D.value.coverage_10, 0), 'var(--amber)') +
       kpi('Odds Brier', D.odds.brier.toFixed(3), 'OOF · base ' + ((D.odds.n - D.odds.positives) * D.odds.positives / (D.odds.n * D.odds.n)).toFixed(3), 'var(--blue)') +
       kpi('Odds AUC', D.odds.auc.toFixed(3), D.odds.n + ' rows · ' + D.odds.positives + ' token', 'var(--violet)') +
-      kpi('Terms kept', '1 / ' + D.odds.feature_names.length, 'value TVL · odds 11 + ' + (D.odds.feature_names.length - 11) + ' chain', 'var(--mint)') +
+      kpi('Terms kept', D.odds.blocks.length + ' / ' + D.odds.term_tests.length, 'odds blocks · value 1 + trim', 'var(--mint)') +
       kpi('Verdicts', VC.FARM + '/' + VC.THIN + '/' + VC.SKIP, 'FARM / THIN / SKIP', 'var(--coral)');
 
     var segs = D.buckets.map(function (b) {
@@ -126,15 +126,15 @@
 
     return '<div class="grid kpis">' + kpis + '</div>' +
       '<div class="grid two">' +
-        '<div class="card"><h3>758 protocols, accounted once</h3><p class="note">Six named buckets sum to the snapshot. Only the first three are ranked; the rest are explained, not hidden.</p>' +
+        '<div class="card"><h3>758 protocols, accounted once</h3><p class="note">Six buckets sum to the snapshot; the first three are ranked.</p>' +
           '<div class="bar">' + segs + '</div><div class="legend">' + legend + '</div>' +
           '<p class="note" style="margin:8px 0 0">Ranked <b>' + (D.buckets[0].count + D.buckets[1].count + D.buckets[2].count) + '</b> of <b>' + D.protocol_size + '</b>. Priced peers train the size curve; token records without a usable market cap stay out of both the curve and the board.</p></div>' +
-        '<div class="card"><h3>Never ranked · set aside</h3><p class="note">Wrapped, staked, bridged, versioned or exchange products of a token that already trades. Naming them is the accounting.</p>' +
+        '<div class="card"><h3>Never ranked · set aside</h3><p class="note">Wrapped, staked, bridged, versioned or exchange products of a token that trades.</p>' +
           '<div class="explain">' + explain + '</div></div>' +
       '</div>' +
       '<div class="grid meth">' +
-        '<div class="card"><h4>If-launch value</h4><p><b>log10 mcap = ' + D.value.intercept.toFixed(3) + ' + ' + D.value.coefficients[0].toFixed(3) + ' · log10 TVL</b>. Growth, age and category were tested and dropped; odds carry them. Cap <b>' + usd(D.value.cap_usd) + '</b>.</p></div>' +
-        '<div class="card"><h4>Token odds</h4><p>Logistic on TVL, growth, an age spline, chains, chain dummies and category. <b>AUC ' + D.odds.auc.toFixed(3) + '</b> · <b>Brier ' + D.odds.brier.toFixed(3) + '</b>, five held-out folds.</p></div>' +
+        '<div class="card"><h4>If-launch value</h4><p><b>log10 mcap = ' + D.value.intercept.toFixed(3) + ' + ' + D.value.coefficients[0].toFixed(3) + ' · log10 TVL</b>. Peers outside ' + D.value.trim_low + '×–' + D.value.trim_high + '× TVL are trimmed from the fit (n=' + D.value.n + '). Growth and category were tested and dropped; odds carry them. Cap <b>' + usd(D.value.cap_usd) + '</b>.</p></div>' +
+        '<div class="card"><h4>Token odds</h4><p>Logistic blocks: age spline, chains, chain dummies, category prior. <b>' + D.odds.blocks.length + ' of ' + D.odds.term_tests.length + ' blocks</b> cleared the 1% gate. <b>AUC ' + D.odds.auc.toFixed(3) + '</b> · <b>Brier ' + D.odds.brier.toFixed(3) + '</b>, five held-out folds.</p></div>' +
         '<div class="card"><h4>Implied · range</h4><p><b>implied = if-launch × odds</b>, floored at $1. P25–P75: 200 seeded refits + residual. Seed <b>0x' + D.seed.toString(16) + '</b>.</p></div>' +
       '</div>';
   }
@@ -145,10 +145,10 @@
     }).slice(0, 3);
     if (!farm.length) return '';
     var picks = farm.map(function (r) {
-      return '<a href="#p/' + esc(r.slug) + '" title="' + esc(r.name + ' · ' + r.category + ' · implied ' + usd(r.implied_value_usd)) + '">#' + r.rank + ' ' + esc(r.name) + ' <b>+' + '$' + r.farm.net_per_hour.toFixed(1) + '/h</b></a>';
+      return '<a href="#p/' + esc(r.slug) + '" title="' + esc(r.name + ' · implied ' + usd(r.implied_value_usd)) + '">#' + r.rank + ' ' + esc(r.name) + ' <b>+' + '$' + r.farm.net_per_hour.toFixed(1) + '/h</b></a>';
     }).join('');
     return '<div class="beststrip"><span class="lab">Farm now</span>' + picks +
-      '<span class="why">highest net/hour at the ' + usdFull(D.position_usd) + ' reference · ranking is by implied value, the verdict is separate</span>' +
+      '<span class="why">highest net/hour at ' + usdFull(D.position_usd) + ' · ranking is by implied value</span>' +
       '<button type="button" class="chipbtn" data-quick="FARM">all ' + VC.FARM + ' FARM →</button></div>';
   }
 
@@ -160,10 +160,10 @@
     var cats = uniqueSorted(D.rows.map(function (r) { return r.category || '(none)'; }));
     var chains = uniqueSorted(D.rows.reduce(function (a, r) { return a.concat(r.chains || []); }, []));
     return '<div class="controls">' +
-      '<input type="search" id="q" placeholder="Search protocol, slug, category or chain" value="' + esc(state.q) + '">' +
+      '<input type="search" id="q" placeholder="Search name, slug, category, chain" value="' + esc(state.q) + '">' +
       '<select id="fcat"><option value="">Category: all</option>' + cats.map(function (c) { return '<option' + (state.category === c ? ' selected' : '') + '>' + esc(c) + '</option>'; }).join('') + '</select>' +
       '<select id="fchain"><option value="">Chain: all</option>' + chains.map(function (c) { return '<option' + (state.chain === c ? ' selected' : '') + '>' + esc(c) + '</option>'; }).join('') + '</select>' +
-      '<select id="fverdict"><option value="">Verdict: all</option>' + ['FARM', 'THIN', 'SKIP'].map(function (v) { return '<option' + (state.verdict === v ? ' selected' : '') + '>' + v + '</option>'; }).join('') + '</select>' +
+      '<select id="fverdict"><option value="">Verdict: all</option>' + ['FARM', 'THIN', 'SKIP'].map(function (v) { return '<option' + (state.verdict === v || state.quick === v ? ' selected' : '') + '>' + v + '</option>'; }).join('') + '</select>' +
       '<select id="ftier"><option value="">Tier: all</option>' + ['watchlist', 'early', 'off-list'].map(function (v) { return '<option value="' + v + '"' + (state.tier === v ? ' selected' : '') + '>' + v + '</option>'; }).join('') + '</select>' +
       '<div class="chips">' + quickChip('all', 'All') + quickChip('watchlist', 'Watchlist ' + D.watchlist_size) + quickChip('early', 'Early') + quickChip('off-list', 'Off-list') + quickChip('FARM', 'FARM') + quickChip('THIN', 'THIN') + quickChip('SKIP', 'SKIP') + '</div>' +
       '<span class="count" id="count"></span></div>';
@@ -220,23 +220,23 @@
     var body = rows.map(function (r) {
       var rp = rowRange(r);
       var tierTag = r.watchlist ? '<span class="tag wl">WATCHLIST</span>' : '<span class="tag ' + (r.tier === 'early' ? 'early' : 'off') + '">' + r.tier.toUpperCase() + '</span>';
-      var g = r.change_7d == null ? '—' : signed(r.change_7d);
-      var gcol = r.change_7d == null ? '' : (r.change_7d >= 0 ? ' style="color:var(--mint)"' : ' style="color:var(--coral)"');
+      var g = r.change_7d == null ? 'n/a' : signed(r.change_7d);
+      var gcol = r.change_7d == null ? ' style="color:var(--dim)"' : (r.change_7d >= 0 ? ' style="color:var(--mint)"' : ' style="color:var(--coral)"');
       return '<tr data-slug="' + esc(r.slug) + '">' +
-        '<td class="rk"><span class="rkbox">' + r.rank + '<small>' + r.rank_low + '–' + r.rank_high + '</small></span></td>' +
+        '<td class="rk"><span class="rkbox"><b>#' + r.rank + '</b>' + (r.rank_low === r.rank && r.rank_high === r.rank ? '' : '<small>' + r.rank_low + '–' + r.rank_high + '</small>') + '</span></td>' +
         '<td><div class="proto"><span class="pname">' + esc(r.name) + '</span><span class="tags">' + tierTag + '<span class="tag">' + esc(r.category || 'no category') + '</span><span class="tag">' + esc((r.chains || [])[0] || 'chain n/a') + '</span></span></div></td>' +
         '<td class="num">' + usd(r.tvl_usd) + '</td>' +
         '<td class="num"' + gcol + '>' + g + '</td>' +
-        '<td class="num">' + age(r.age_days) + '</td>' +
-        '<td><div class="odds"><div class="topline"><span>' + pct(r.token_odds, 0) + '</span></div><div class="bar-mini"><i style="width:' + Math.max(2, r.token_odds * 100).toFixed(1) + '%"></i></div></div></td>' +
+        '<td class="num age">' + age(r.age_days) + '</td>' +
+        '<td class="oddscell"><div class="odds"><div class="topline"><span>' + pct(r.token_odds, 0) + '</span></div><div class="bar-mini"><i style="width:' + Math.max(2, r.token_odds * 100).toFixed(1) + '%"></i></div></div></td>' +
         '<td class="num">' + usd(r.if_launch_value_usd) + '</td>' +
         '<td><div class="range"><div class="rl"><span class="rv">' + usd(r.implied_value_usd) + '</span><span>' + usd(r.range_p25_usd) + '–' + usd(r.range_p75_usd) + '</span></div><div class="rb"><i style="left:' + rp.a + '%;width:' + rp.w + '%"></i><b style="left:' + rp.b + '%;width:' + rp.c + '%"></b></div></div></td>' +
         '<td><span class="pill ' + r.farm.verdict + '">' + r.farm.verdict + '</span><div style="color:var(--dim);font-size:9px;margin-top:2px">' + (r.farm.net_per_hour >= 0 ? '+' : '') + '$' + r.farm.net_per_hour.toFixed(1) + '/h</div></td>' +
         '</tr>';
     }).join('');
-    if (!rows.length) body = '<tr><td colspan="9"><div class="empty">No protocol matches those filters. Clear the search or pick another verdict.</div></td></tr>';
-    return '<div class="tablewrap"><table><colgroup><col style="width:52px"><col><col style="width:78px"><col style="width:58px"><col style="width:56px"><col style="width:88px"><col style="width:84px"><col style="width:120px"><col style="width:82px"></colgroup><thead><tr>' +
-      th('rank', 'Rank') + th('name', 'Protocol') + th('tvl', 'TVL') + th('growth', '7D') + th('age', 'No-token age') + th('odds', 'Odds') + th('if', 'If launch') + th('implied', 'Implied P25–P75') + th('verdict', 'Verdict / net') +
+    if (!rows.length) body = '<tr><td colspan="9"><div class="empty">No protocol matches. Clear the search or pick another filter.</div></td></tr>';
+    return '<div class="tablewrap"><table><colgroup><col style="width:60px"><col><col style="width:78px"><col style="width:58px"><col style="width:52px"><col style="width:88px"><col style="width:84px"><col style="width:120px"><col style="width:82px"></colgroup><thead><tr>' +
+      th('rank', 'Rank') + th('name', 'Protocol') + th('tvl', 'TVL') + th('growth', '7D') + th('age', 'Age') + th('odds', 'Odds') + th('if', 'If launch') + th('implied', 'Implied P25–P75') + th('verdict', 'Verdict / net') +
       '</tr></thead><tbody id="rows">' + body + '</tbody></table></div>';
   }
 
@@ -348,11 +348,14 @@
     var catTxt = kept
       ? 'add <b>' + (row.model.category_effect_log10 >= 0 ? '+' : '') + row.model.category_effect_log10.toFixed(3) + '</b> for ' + esc(row.category || 'no category')
       : 'no category term: <b>failed the five-fold 1% cut</b> (' + D.value.category_tests.map(function (t) { return 'fold ' + t.fold + ' ' + (t.improvement >= 0 ? '+' : '') + (t.improvement * 100).toFixed(1) + '%'; }).join(', ') + ')';
+    var blkNames = {};
+    D.odds.term_tests.forEach(function (t) { blkNames[t.block] = t.label; });
+    var keptTxt = D.odds.blocks.map(function (b) { return blkNames[b] || b; }).join(', ');
     var steps =
       '<div class="step"><div class="t">Take the snapshot TVL <b>' + usdFull(row.tvl_usd) + '</b>; in log10 dollars that is <b>' + row.model.log10_tvl.toFixed(3) + '</b>.</div></div>' +
       '<div class="step"><div class="t">Apply the fitted size curve: <b>' + D.value.intercept.toFixed(3) + ' + ' + D.value.coefficients[0].toFixed(3) + ' × ' + row.model.log10_tvl.toFixed(3) + ' = ' + (D.value.intercept + D.value.coefficients[0] * row.model.log10_tvl).toFixed(3) + '</b> log10 dollars.</div></div>' +
       '<div class="step"><div class="t">Category effect: ' + catTxt + '. If-launch value <b>' + usdFull(row.if_launch_value_usd) + '</b>' + (row.model.capped ? ' after the ' + usd(D.value.cap_usd) + ' cap' : '') + '.</div></div>' +
-      '<div class="step"><div class="t">Token odds: logistic on TVL, ' + (row.change_7d == null ? 'no 7D change' : signed(row.change_7d) + ' 7D growth') + ', ' + age(row.age_days) + ' listed, ' + (row.chains || []).length + ' chain(s), chain dummies and category → <b>' + pct(row.token_odds, 1) + '</b>.</div></div>' +
+      '<div class="step"><div class="t">Token odds: the blocks that cleared the 1% gate — <b>' + keptTxt + '</b> — score this row at <b>' + pct(row.token_odds, 1) + '</b>.</div></div>' +
       '<div class="step"><div class="t">Multiply: <b>' + usdFull(row.if_launch_value_usd) + ' × ' + pct(row.token_odds, 1) + ' = ' + usdFull(row.implied_value_usd) + '</b>, rank <b>#' + row.rank + '</b> of ' + D.board_size + '.</div></div>' +
       '<div class="step"><div class="t">Range: 200 seeded refits put the middle half at <b>' + usd(row.range_p25_usd) + '–' + usd(row.range_p75_usd) + '</b>; rank range <b>' + row.rank_low + '–' + row.rank_high + '</b>. P10–P90 is ' + usd(row.range_p10_usd) + '–' + usd(row.range_p90_usd) + '.</div></div>';
 
@@ -377,7 +380,6 @@
       }).join('') + '</tbody></table>';
 
     var plan = '<ol class="plan">' + row.farm_steps.map(function (s, i) { return '<li><span>' + (i + 1) + '</span><div>' + esc(s) + '</div></li>'; }).join('') + '</ol>';
-    var cal = calibrationTable();
 
     $('#view').innerHTML =
       '<div class="detailbar"><button class="back" id="back">← Board</button><span class="crumb">Board / #' + row.rank + ' / ' + esc(row.slug) + '</span><span class="chip">checksum <b>' + esc(D.checksum) + '</b> ' + (CK_OK ? '<span class="ok">✓</span>' : '<span class="bad">✗</span>') + '</span></div>' +
@@ -390,20 +392,20 @@
         '<div class="hstats"><div class="hstat"><div class="l">TVL</div><div class="v">' + usd(row.tvl_usd) + '</div></div><div class="hstat"><div class="l">No-token age</div><div class="v">' + age(row.age_days) + '</div></div><div class="hstat"><div class="l">Chains</div><div class="v">' + (row.chains || []).length + '</div></div><div class="hstat"><div class="l">Verdict</div><div class="v"><span class="pill ' + e.verdict + '">' + e.verdict + '</span></div></div></div>' +
         '<div class="rangebig"><div class="track"><i style="left:' + rp.a + '%;width:' + rp.w + '%"></i><b style="left:' + rp.b + '%;width:' + rp.c + '%"></b></div><div class="ends"><span>P10 ' + usd(row.range_p10_usd) + '</span><span>P25 ' + usd(row.range_p25_usd) + '</span><span>P75 ' + usd(row.range_p75_usd) + '</span><span>P90 ' + usd(row.range_p90_usd) + '</span></div></div>' +
       '</div>' +
-      '<div class="card"><h3>Reference position</h3><p class="note">Change the deposit; the verdict recomputes from this row\'s TVL and implied value. Thresholds: FARM ≥ $' + T.farm_per_hour + '/h, THIN ≥ $' + T.thin_per_hour + '/h.</p>' +
+      '<div class="card"><h3>Reference position</h3><p class="note">Change the deposit; the verdict recomputes. Thresholds: FARM ≥ $' + T.farm_per_hour + '/h, THIN ≥ $' + T.thin_per_hour + '/h.</p>' +
         '<div style="display:flex;gap:6px;align-items:center;margin-bottom:9px"><span style="color:var(--dim);font:10px var(--mono)">$</span><input id="pos" type="number" min="100" step="500" value="' + pos + '" style="width:110px;background:#081722;border:1px solid var(--line);border-radius:7px;color:var(--fg);padding:7px;font:12px var(--mono)"><button class="ghost" id="posgo" type="button">recompute</button></div>' +
         '<div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:10px">' + [2500, 7500, 15000].map(function (p) { return '<button class="chipbtn" data-pos="' + p + '" type="button">$' + p.toLocaleString('en-US') + '</button>'; }).join('') + '</div>' +
         '<div style="font:800 34px/1 var(--mono);color:' + (e.nph >= T.farm_per_hour ? 'var(--mint)' : e.nph >= 0 ? 'var(--amber)' : 'var(--coral)') + '">' + (e.nph >= 0 ? '+' : '') + '$' + e.nph.toFixed(1) + '<span style="font-size:13px;color:var(--muted)">/h</span></div>' +
         '<div style="color:var(--muted);font:10px/1.5 var(--mono);margin-top:6px">net <b style="color:var(--fg)">' + (e.net >= 0 ? '+' : '') + usdFull(e.net) + '</b> over <b style="color:var(--fg)">' + e.hours.toFixed(1) + ' h</b> · capture ' + usd(e.capture) + ' − gas ' + usd(e.gas) + ' − carry ' + usd(e.carry) + '</div>' +
         '<p class="note whyfarm" style="margin:10px 0 0">' + farmWhy(row, e) + '</p>' +
-        '<p class="note" style="margin:6px 0 0">The farm verdict is an economic screen, not a promise of an airdrop. It counts only what this reference position could capture if rewards were pro-rata on TVL.</p></div></div>' +
+        '<p class="note" style="margin:6px 0 0">The verdict is an economic screen, not a promise of an airdrop: it counts only what this position could capture if rewards were pro-rata on TVL.</p></div></div>' +
       '<div class="detailgrid"><div class="stack">' +
-        '<div class="card"><h3>How the implied value is built</h3><p class="note">Every number below is this row\'s, not an illustration. The formula is stated in the header.</p><div class="steps">' + steps + '</div></div>' +
-        '<div class="card"><h3>Farm plan · ' + row.farm_steps.length + ' steps</h3><p class="note">Concrete actions with a cost and a time, derived from category, chain and TVL. Read the protocol\'s own app before acting.</p>' + plan + '</div>' +
+        '<div class="card"><h3>How the implied value is built</h3><p class="note">Every number is this row\'s; the formula is in the header.</p><div class="steps">' + steps + '</div></div>' +
+        '<div class="card"><h3>Farm plan · ' + row.farm_steps.length + ' steps</h3><p class="note">Each step carries a cost and a time. Read the protocol\'s app before acting.</p>' + plan + '</div>' +
       '</div><div class="stack">' +
         '<div class="card"><h3>Farm economics</h3><p class="note">Position <b>' + usdFull(pos) + '</b> · horizon <b>' + D.horizon_weeks + ' weeks</b> · carry hurdle <b>' + pct(D.carry_rate, 1) + '/yr</b>.</p>' + kv + '</div>' +
         '<div class="card"><h3>Sensitivity · net $/hour</h3><p class="note">Position size × capture factor, same gas and carry. Green clears $' + T.farm_per_hour + '/h.</p>' + sens + '</div>' +
-        '<div class="card"><h3>Token odds vs age</h3><p class="note">The odds model at this row\'s TVL, growth, chains and category; the amber point is its recorded age.</p>' + oddsChart(row) + cal + '</div>' +
+        '<div class="card"><h3>Token odds vs age</h3><p class="note">The odds model at this row\'s TVL, growth, chains and category; the amber point is its recorded age.</p>' + oddsChart(row) + '</div>' +
       '</div></div>';
 
     $('#back').onclick = function () { location.hash = '#board'; };
@@ -462,10 +464,10 @@
     }).join('');
     $('#view').innerHTML =
       '<h3 style="margin:6px 0 9px;font:600 14px var(--sans)">Ledger · the snapshot accounted once</h3>' +
-      '<div class="ledger"><div class="card"><h3>Six buckets · sum ' + D.protocol_size + '</h3><p class="note">Watchlist, early and off-list rows are ranked. Set-aside and token-without-mcap rows are named and kept out of the ranking; priced peers train the curve. The sum is an assertion: ' + D.protocol_size + '.</p>' + rows + '</div>' +
-      '<div class="stack"><div class="card"><h3>Set aside · examples</h3><p class="note">Wrapped, staked, bridged, versioned or exchange products. The full bucket is ' + D.buckets.filter(function (b) { return b.key === 'set-aside'; })[0].count + ' rows.</p><div class="explain">' + aside + '</div></div>' +
-      '<div class="card"><h3>Off-list · above the floor, not on the watchlist</h3><p class="note">' + D.buckets.filter(function (b) { return b.key === 'off-list'; })[0].count + ' clean pre-token records the house list omits; they are ranked as early subjects, not discarded.</p><div class="explain">' + off + '</div></div></div></div>' +
-      '<div class="card" style="margin-top:10px"><h3>Token already trades · kept apart from the board</h3><p class="note">The market\'s own market cap, not a model output. These are the peers the value curve learns from; none is ranked as a launch.</p><div class="tablewrap"><table class="livetbl"><colgroup><col><col style="width:96px"><col style="width:96px"><col style="width:70px"><col style="width:66px"></colgroup><thead><tr><th>Protocol</th><th style="text-align:right">TVL</th><th style="text-align:right">Market cap</th><th style="text-align:right">7D</th><th style="text-align:right">mcap / TVL</th></tr></thead><tbody>' + live + '</tbody></table></div></div>' +
+      '<div class="ledger"><div class="card"><h3>Six buckets · sum ' + D.protocol_size + '</h3><p class="note">Watchlist, early and off-list rows are ranked; the rest are named and kept out of it. The sum is an assertion: ' + D.protocol_size + '.</p>' + rows + '</div>' +
+      '<div class="stack"><div class="card"><h3>Set aside · examples</h3><p class="note">Wrapped, staked, bridged or versioned products; the full bucket is ' + D.buckets.filter(function (b) { return b.key === 'set-aside'; })[0].count + ' rows.</p><div class="explain">' + aside + '</div></div>' +
+      '<div class="card"><h3>Off-list · above the floor, not on the watchlist</h3><p class="note">' + D.buckets.filter(function (b) { return b.key === 'off-list'; })[0].count + ' pre-token records the house list omits, ranked as early subjects.</p><div class="explain">' + off + '</div></div></div></div>' +
+      '<div class="card" style="margin-top:10px"><h3>Token already trades · kept apart from the board</h3><p class="note">The market\'s own market cap, not a model output; the value curve learns from these peers.</p><div class="tablewrap"><table class="livetbl"><colgroup><col><col style="width:96px"><col style="width:96px"><col style="width:70px"><col style="width:66px"></colgroup><thead><tr><th>Protocol</th><th style="text-align:right">TVL</th><th style="text-align:right">Market cap</th><th style="text-align:right">7D</th><th style="text-align:right">mcap / TVL</th></tr></thead><tbody>' + live + '</tbody></table></div></div>' +
       '<div class="card" style="margin-top:10px"><h3>Checksum · reproducibility</h3><p class="note">FNV-1a over <b>JSON.stringify(rows)</b>, recomputed in this page. Stored <b>' + esc(D.checksum) + '</b>; recomputed <b>' + CK + '</b> ' + (CK_OK ? '<span class="ok">✓ match</span>' : '<span class="bad">✗ mismatch</span>') + '. Seed <b>0x' + D.seed.toString(16) + '</b>; two runs write identical bytes.</p></div>';
   }
 
@@ -478,20 +480,24 @@
     var vt = D.value.category_tests.map(function (t) {
       return '<div class="ft">fold <b>' + t.fold + '</b> no-cat <b>' + t.noCategory.toFixed(3) + '</b> · cat <b>' + t.withCategory.toFixed(3) + '</b> · <span class="' + (t.improvement >= 0 ? 'ok' : 'bad') + '">' + (t.improvement * 100).toFixed(1) + '%</span></div>';
     }).join('');
-    var oddsTests = '<div class="foldtest"><div class="ft">5-fold OOF</div><div class="ft">Brier <b>' + D.odds.brier.toFixed(4) + '</b></div><div class="ft">AUC <b>' + D.odds.auc.toFixed(4) + '</b></div><div class="ft">positives <b>' + D.odds.positives + ' / ' + D.odds.n + '</b></div></div>';
+    var oddsTests = '<div class="foldtest"><div class="ft">5-fold OOF</div><div class="ft">Brier <b>' + D.odds.brier.toFixed(4) + '</b> (target 0.18)</div><div class="ft">AUC <b>' + D.odds.auc.toFixed(4) + '</b> (target 0.82)</div><div class="ft">positives <b>' + D.odds.positives + ' / ' + D.odds.n + '</b></div></div>';
+    var gate = '<table class="coef gate"><thead><tr><th>block</th><th>AUC with</th><th>without</th><th>Brier with</th><th>without</th><th>verdict</th></tr></thead><tbody>' +
+      D.odds.term_tests.map(function (t) {
+        return '<tr><td>' + esc(t.label) + '</td><td class="v">' + t.with_auc.toFixed(4) + '</td><td>' + t.without_auc.toFixed(4) + '</td><td class="v">' + t.with_brier.toFixed(4) + '</td><td>' + t.without_brier.toFixed(4) + '</td><td class="' + (t.kept ? 'ok' : 'bad') + '">' + (t.kept ? 'kept' : 'dropped') + ' · ' + (t.brier_improvement * 100).toFixed(1) + '% Brier</td></tr>';
+      }).join('') + '</tbody></table>';
     $('#view').innerHTML =
       '<h3 style="margin:6px 0 9px;font:600 14px var(--sans)">Model evidence · all numbers held out</h3>' +
       '<div class="grid meth">' +
-        '<div class="card"><h4>Size curve</h4><p><b>log10 mcap = ' + D.value.intercept.toFixed(4) + ' + ' + D.value.coefficients[0].toFixed(4) + ' · log10 TVL</b>. Fit on <b>' + D.value.n + '</b> priced peers with a Huber loss; <b>' + D.value.median_miss_multiple.toFixed(2) + '×</b> median held-out miss, <b>' + pct(D.value.within_10x, 0) + '</b> inside 10×. Rank correlation <b>' + D.value.rank_correlation.toFixed(3) + '</b>.</p></div>' +
-        '<div class="card"><h4>Terms tested, not assumed</h4><p>Growth, age, chain count and category were each fitted and scored on five held-out folds. The category effect cleared the 1% cut on <b>' + D.value.category_tests.filter(function (t) { return t.improvement >= 0.01; }).length + ' of ' + D.value.category_tests.length + '</b> folds, so it is <b>' + (D.value.category_kept ? 'kept' : 'dropped') + '</b>. A term stays only if it clears the cut on every fold.</p></div>' +
-        '<div class="card"><h4>Uncertainty</h4><p><b>' + 200 + '</b> seeded bootstrap refits. The middle half holds <b>' + pct(D.value.coverage_25, 0) + '</b> of priced peers (nominal 50%); P10–P90 holds <b>' + pct(D.value.coverage_10, 0) + '</b> (nominal 80%). Cap <b>' + usd(D.value.cap_usd) + '</b> = 2× the largest peer.</p></div>' +
+        '<div class="card"><h4>Size curve</h4><p><b>log10 mcap = ' + D.value.intercept.toFixed(4) + ' + ' + D.value.coefficients[0].toFixed(4) + ' · log10 TVL</b>. Fit on <b>' + D.value.n + '</b> priced peers inside ' + D.value.trim_low + '×–' + D.value.trim_high + '× TVL (others trimmed) with a Huber loss; <b>' + D.value.median_miss_multiple.toFixed(2) + '×</b> median held-out miss. Rank correlation <b>' + D.value.rank_correlation.toFixed(3) + '</b>.</p></div>' +
+        '<div class="card"><h4>Terms tested, not assumed</h4><p>Growth, age and category were each fitted and scored on five held-out folds. The category effect cleared the 1% cut on <b>' + D.value.category_tests.filter(function (t) { return t.improvement >= 0.01; }).length + ' of ' + D.value.category_tests.length + '</b> folds, so it is <b>' + (D.value.category_kept ? 'kept' : 'dropped') + '</b>; growth and age did not clear it. A term stays only if it cuts both held-out errors by 1% relative.</p></div>' +
+        '<div class="card"><h4>Uncertainty</h4><p><b>' + 200 + '</b> seeded bootstrap refits. P25–P75 holds <b>' + pct(D.value.coverage_25, 0) + '</b> of priced peers (nominal 50%); P10–P90 <b>' + pct(D.value.coverage_10, 0) + '</b> (nominal 80%). Cap <b>' + usd(D.value.cap_usd) + '</b> = 2× the largest peer.</p></div>' +
       '</div>' +
       '<div class="modelgrid" style="margin-top:10px"><div class="card"><h3>Value model · coefficients</h3><p class="note">Response log10(market cap). Features in order; the intercept is log10 dollars at TVL = 1.</p>' + coefTable(D.value.feature_names, D.value.coefficients, D.value.intercept) +
         '<div class="foldtest">' + vt + '</div><p class="note" style="margin:8px 0 0">Residual quantiles (log10): P10 ' + D.value.quantiles.p10.toFixed(3) + ' · P25 ' + D.value.quantiles.p25.toFixed(3) + ' · P50 ' + D.value.quantiles.p50.toFixed(3) + ' · P75 ' + D.value.quantiles.p75.toFixed(3) + ' · P90 ' + D.value.quantiles.p90.toFixed(3) + '.</p></div>' +
-        '<div class="card"><h3>Odds model · coefficients</h3><p class="note">Response “the snapshot records a token”. 5-fold out-of-fold metrics; an age spline and chain dummies carry listing age and chain footprint; category effects are shrunken deviations.</p>' + coefTable(D.odds.feature_names, D.odds.coefficients, D.odds.intercept) + oddsTests + '</div></div>' +
-      '<div class="card" style="margin-top:10px"><h3>Priced peers · the curve the model learned</h3><p class="note">Each dot is a protocol that already trades: TVL on the horizontal, market cap on the vertical, both log10. The mint line is the fitted size curve; the amber dot is the board\'s #1 pre-token row projected at its TVL.</p>' + scatter() + '</div>' +
-      '<div class="modelgrid" style="margin-top:10px"><div class="card"><h3>Odds calibration</h3><p class="note">Deciles of predicted odds on the held-out folds. The realised rate should track the prediction.</p>' + calibrationTable() + '</div>' +
-        '<div class="card"><h3>What the model refuses to claim</h3><p class="note">It never says a protocol will launch a token: it says whether the snapshot records one. It never ranks a token that already trades. It never hides a protocol: every one of the ' + D.protocol_size + ' sits in a named bucket. It never trusts a single fold: every term and every range is held out. And it never uses the clock: the run is a pure function of the sealed snapshot and seed 0x' + D.seed.toString(16) + '.</p><p class="note" style="margin:8px 0 0">Category effects (log10): ' + (D.value.category_effects.length ? D.value.category_effects.map(function (x) { return esc(x.category) + ' ' + x.effect_log10.toFixed(2); }).join(' · ') : 'none kept in the value curve') + '.</p></div></div>';
+        '<div class="card"><h3>Odds model · coefficients</h3><p class="note">Response “the snapshot records a token”. Each block is dropped and re-scored; it stays only if that hurts both AUC and Brier by 1%. Category effects are shrunken.</p>' + coefTable(D.odds.feature_names, D.odds.coefficients, D.odds.intercept) + oddsTests + gate + '</div></div>' +
+      '<div class="card" style="margin-top:10px"><h3>Priced peers · the curve the model learned</h3><p class="note">Each dot is a protocol that already trades: TVL horizontally, market cap vertically, both log10. The mint line is the fitted curve; the amber dot is #1 projected at its TVL.</p>' + scatter() + '</div>' +
+      '<div class="modelgrid" style="margin-top:10px"><div class="card"><h3>Odds calibration</h3><p class="note">Deciles of held-out predicted odds; realised should track predicted.</p>' + calibrationTable() + '</div>' +
+        '<div class="card"><h3>What the model refuses to claim</h3><p class="note">It never says a protocol will launch a token, only whether the snapshot records one. It never ranks a token that already trades, and never hides a protocol: all ' + D.protocol_size + ' sit in a named bucket. Every term and range is held out; the clock is never read, so the run is a pure function of the sealed snapshot and seed 0x' + D.seed.toString(16) + '.</p><p class="note" style="margin:8px 0 0">Category effects (log10): ' + (D.value.category_effects.length ? D.value.category_effects.map(function (x) { return esc(x.category) + ' ' + x.effect_log10.toFixed(2); }).join(' · ') : 'none kept in the value curve') + '.</p></div></div>';
   }
 
   function scatter() {
@@ -519,10 +525,11 @@
 
   function renderFoot() {
     $('#foot').innerHTML = '<span>FNV-1a board checksum <b>' + esc(D.checksum) + '</b> · page recompute <b class="' + (CK_OK ? 'ok' : 'bad') + '">' + CK + (CK_OK ? ' ✓' : ' ✗') + '</b> · snapshot <b>' + esc(D.as_of) + '</b> · model <b>' + esc(D.model_version) + '</b> · seed <b>0x' + D.seed.toString(16) + '</b></span>' +
-      '<span>Static page: no network, no clock, no cookies. Figures are this entry\'s claims, not make.fun\'s.</span>';
+      '<span>No network, no clock, no cookies; figures are this entry\'s claims.</span>';
   }
 
   function render() {
+    $('#view').className = state.protocol ? 'detail' : '';
     Array.prototype.forEach.call(document.querySelectorAll('#tabs a'), function (a) {
       a.className = state.tab === a.getAttribute('data-tab') && !state.protocol ? 'on' : '';
     });
