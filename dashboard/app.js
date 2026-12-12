@@ -133,6 +133,13 @@ kpi('Odds Brier', D.odds.brier.toFixed(3), 'OOF · base ' + ((D.odds.n - D.odds.
 kpi('Odds AUC', D.odds.auc.toFixed(3), D.odds.n + ' rows · ' + D.odds.positives + ' token', 'var(--violet)') +
 kpi('Terms kept', D.odds.blocks.length + ' / ' + D.odds.term_tests.length, 'odds blocks · value 1 + trim', 'var(--mint)') +
 kpi('Verdicts', VC.FARM + '/' + VC.THIN + '/' + VC.SKIP, 'FARM / THIN / SKIP', 'var(--coral)');
+return '<div class="grid kpis">' + kpis + '</div>' +
+verifyStrip() +
+'<div class="cover">' + termLedger() + calibrCard() + '</div>';
+}
+// The accounting and the two model notes sit under the ranked rows: the cover leads with
+// the evidence, the farm picks and the board itself.
+function boardAccount() {
 var segs = D.buckets.map(function (b) {
 return '<span title="' + esc(b.label + ': ' + b.count) + '" style="width:' + (b.count / D.protocol_size * 100).toFixed(3) + '%;background:' + COLORS[b.key] + '"></span>';
 }).join('');
@@ -142,10 +149,7 @@ return '<div><i style="background:' + COLORS[b.key] + '"></i><span class="k">' +
 var explain = D.set_aside.map(function (x) {
 return '<div class="ex"><span class="nm">' + esc(x.name) + '</span><span class="rs">' + esc(x.reason) + '</span><span class="tv">' + usd(x.tvl_usd) + ' TVL · records no token, so it cannot launch as itself</span></div>';
 }).join('');
-return '<div class="grid kpis">' + kpis + '</div>' +
-verifyStrip() +
-'<div class="cover">' + termLedger() + calibrCard() + '</div>' +
-'<div class="grid two">' +
+return '<div class="grid two">' +
 '<div class="card"><h3>758 protocols, accounted once</h3><p class="note">Six buckets sum to the snapshot; the first three are ranked.</p>' +
 '<div class="bar">' + segs + '</div><div class="legend">' + legend + '</div>' +
 '<p class="note" style="margin:8px 0 0">Ranked <b>' + (D.buckets[0].count + D.buckets[1].count + D.buckets[2].count) + '</b> of <b>' + D.protocol_size + '</b>. Priced peers train the size curve; token records without a usable market cap stay out of both the curve and the board.</p></div>' +
@@ -260,7 +264,7 @@ var b = (Math.log10(Math.max(1.01, r.range_p75_usd)) - lo) / span * 100;
 return { a: Math.max(0, a).toFixed(1), w: Math.max(1, b - a).toFixed(1), b: Math.max(0, a).toFixed(1), c: Math.max(1, b - a).toFixed(1) };
 }
 function renderBoard(keepScroll) {
-$('#view').innerHTML = boardHeader() + bestStrip() + controls() + table(filtered());
+$('#view').innerHTML = boardHeader() + bestStrip() + controls() + table(filtered()) + boardAccount();
 $('#count').innerHTML = 'Showing <b>' + filtered().length + '</b> of <b>' + D.board_size + '</b>';
 bindBoard();
 if (keepScroll) window.scrollTo(0, 0);
