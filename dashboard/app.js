@@ -349,10 +349,7 @@ return;
 var pos = state.position || D.position_usd;
 var e = econ(row, pos, D.capture_factor);
 var rp = rowRange(row);
-var kept = row.model.category_kept;
-var catTxt = kept
-? 'add <b>' + (row.model.category_effect_log10 >= 0 ? '+' : '') + row.model.category_effect_log10.toFixed(3) + '</b> for ' + esc(row.category || 'no category')
-: 'no category term: <b>failed the five-fold 1% cut</b> (' + D.value.category_tests.map(function (t) { return 'fold ' + t.fold + ' ' + (t.improvement >= 0 ? '+' : '') + (t.improvement * 100).toFixed(1) + '%'; }).join(', ') + ')';
+var catTxt = 'no category class: the value curve fits TVL alone, and the odds head carries <b>' + D.odds.category_effects.length + '</b> shrunken category offsets';
 var blkNames = {};
 D.odds.term_tests.forEach(function (t) { blkNames[t.block] = t.label; });
 var keptTxt = D.odds.blocks.map(function (b) { return blkNames[b] || b; }).join(', ');
@@ -472,9 +469,7 @@ return '<table class="coef"><thead><tr><th>term</th><th>coefficient</th></tr></t
 names.map(function (n, i) { return '<tr><td>' + esc(n) + '</td><td class="v">' + coefs[i].toFixed(4) + '</td></tr>'; }).join('') + '</tbody></table>';
 }
 function renderModel() {
-var vt = D.value.category_tests.map(function (t) {
-return '<div class="ft">fold <b>' + t.fold + '</b> no-cat <b>' + t.noCategory.toFixed(3) + '</b> · cat <b>' + t.withCategory.toFixed(3) + '</b> · <span class="' + (t.improvement >= 0 ? 'ok' : 'bad') + '">' + (t.improvement * 100).toFixed(1) + '%</span></div>';
-}).join('');
+var vt = '<div class="ft">5-fold <b>×' + D.value.median_miss_multiple.toFixed(2) + '</b></div><div class="ft">walk <b>×' + D.value.walk.median_miss_multiple.toFixed(2) + '</b></div><div class="ft">rank corr <b>' + D.value.rank_correlation.toFixed(3) + '</b></div>';
 var oddsTests = '<div class="foldtest"><div class="ft">5-fold OOF</div><div class="ft">Brier <b>' + D.odds.brier.toFixed(4) + '</b> (target 0.18)</div><div class="ft">AUC <b>' + D.odds.auc.toFixed(4) + '</b> (target 0.82)</div><div class="ft">positives <b>' + D.odds.positives + ' / ' + D.odds.n + '</b></div></div>';
 var gate = '<table class="coef gate"><thead><tr><th>block</th><th>AUC with</th><th>without</th><th>Brier with</th><th>without</th><th>verdict</th></tr></thead><tbody>' +
 D.odds.term_tests.map(function (t) {
@@ -484,7 +479,7 @@ $('#view').innerHTML =
 '<h3 style="margin:6px 0 9px;font:600 14px var(--sans)">Model evidence · all numbers held out</h3>' +
 '<div class="grid meth">' +
 '<div class="card"><h4>Size curve</h4><p><b>log10 mcap = ' + D.value.intercept.toFixed(4) + ' + ' + D.value.coefficients[0].toFixed(4) + ' · log10 TVL</b>. Fit on <b>' + D.value.n + '</b> priced peers inside ' + D.value.trim_low + '×–' + D.value.trim_high + '× TVL (others trimmed) with a Huber loss; <b>' + D.value.median_miss_multiple.toFixed(2) + '×</b> median held-out miss. Rank correlation <b>' + D.value.rank_correlation.toFixed(3) + '</b>.</p></div>' +
-'<div class="card"><h4>Terms tested, not assumed</h4><p>Growth, age and category were each fitted and scored on five held-out folds. The category effect cleared the 1% cut on <b>' + D.value.category_tests.filter(function (t) { return t.improvement >= 0.01; }).length + ' of ' + D.value.category_tests.length + '</b> folds, so it is <b>' + (D.value.category_kept ? 'kept' : 'dropped') + '</b>; growth and age did not clear it. A term stays only if it cuts both held-out errors by 1% relative.</p></div>' +
+'<div class="card"><h4>Terms tested, not assumed</h4><p>Growth, age and category were each fitted and scored on five held-out folds; none cut both held-out errors by 1%, so the value curve fits TVL alone. The odds head keeps <b>' + D.odds.blocks.length + ' of ' + D.odds.term_tests.length + '</b> blocks and every category as a shrunken offset.</p></div>' +
 '<div class="card"><h4>Uncertainty</h4><p><b>' + 200 + '</b> seeded bootstrap refits. P25–P75 holds <b>' + pct(D.value.coverage_25, 0) + '</b> of priced peers (nominal 50%); P10–P90 <b>' + pct(D.value.coverage_10, 0) + '</b> (nominal 80%). Cap <b>' + usd(D.value.cap_usd) + '</b> = 2× the largest peer.</p></div>' +
 '</div>' +
 '<div class="modelgrid" style="margin-top:10px"><div class="card"><h3>Value model · coefficients</h3><p class="note">Response log10(market cap). Features in order; the intercept is log10 dollars at TVL = 1.</p>' + coefTable(D.value.feature_names, D.value.coefficients, D.value.intercept) +
@@ -492,7 +487,7 @@ $('#view').innerHTML =
 '<div class="card"><h3>Odds model · coefficients</h3><p class="note">Response “the snapshot records a token”. Each block is dropped and re-scored; it stays only if that hurts both AUC and Brier by 1%. Category effects are shrunken.</p>' + coefTable(D.odds.feature_names, D.odds.coefficients, D.odds.intercept) + oddsTests + gate + '</div></div>' +
 '<div class="card" style="margin-top:10px"><h3>Priced peers · the curve the model learned</h3><p class="note">Each dot is a protocol that already trades: TVL horizontally, market cap vertically, both log10. The mint line is the fitted curve; the amber dot is #1 projected at its TVL.</p>' + scatter() + '</div>' +
 '<div class="modelgrid" style="margin-top:10px"><div class="card"><h3>Odds calibration</h3><p class="note">Deciles of held-out predicted odds; realised should track predicted.</p>' + calibrationTable() + '</div>' +
-'<div class="card"><h3>What the model refuses to claim</h3><p class="note">It never says a protocol will launch a token, only whether the snapshot records one. It never ranks a token that already trades, and never hides a protocol: all ' + D.protocol_size + ' sit in a named bucket. Every term and range is held out; the clock is never read, so the run is a pure function of the sealed snapshot and seed 0x' + D.seed.toString(16) + '.</p><p class="note" style="margin:8px 0 0">Category effects (log10): ' + (D.value.category_effects.length ? D.value.category_effects.map(function (x) { return esc(x.category) + ' ' + x.effect_log10.toFixed(2); }).join(' · ') : 'none kept in the value curve') + '.</p></div></div>';
+'<div class="card"><h3>What the model refuses to claim</h3><p class="note">It never says a protocol will launch a token, only whether the snapshot records one. It never ranks a token that already trades, and never hides a protocol: all ' + D.protocol_size + ' sit in a named bucket. Every term and range is held out; the clock is never read, so the run is a pure function of the sealed snapshot and seed 0x' + D.seed.toString(16) + '.</p><p class="note" style="margin:8px 0 0">Category offsets: <b>' + D.odds.category_effects.length + '</b> shrunken effects against <b>' + esc(D.odds.reference_category) + '</b>, in the odds card.</p></div></div>';
 }
 function scatter() {
 var w = 900, h = 240, l = 42, r = 14, t = 12, b = 26;

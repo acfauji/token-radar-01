@@ -1548,6 +1548,33 @@ export interface FarmEconomics {
   profile: TimeProfile;
 }
 
+/**
+ * What a board row keeps of the farm economics: the fields the page and the CSV read, at
+ * display precision. The rest (capture, carry, net, the position and its factor) is shared
+ * once in the radar header and recomputed in the page for whatever position a reader picks.
+ */
+export interface FarmSummary {
+  gas_usd: number;
+  gas_tx_count: number;
+  gas_class: string;
+  hours: number;
+  net_per_hour: number;
+  verdict: 'FARM' | 'THIN' | 'SKIP';
+  profile: { label: string };
+}
+
+function farmSummary(f: FarmEconomics): FarmSummary {
+  return {
+    gas_usd: f.gas_usd,
+    gas_tx_count: f.gas_tx_count,
+    gas_class: f.gas_class,
+    hours: round2(f.hours),
+    net_per_hour: round2(f.net_per_hour),
+    verdict: f.verdict,
+    profile: { label: f.profile.label },
+  };
+}
+
 /** The reference-position farm economics the board prints for one protocol. */
 export function farmEconomics(p: SnapshotProtocol, impliedUsd: number): FarmEconomics {
   const chain = p.chains[0] ?? 'its main chain';
@@ -1582,17 +1609,17 @@ export function farmEconomics(p: SnapshotProtocol, impliedUsd: number): FarmEcon
 function actionSentence(p: SnapshotProtocol, position: number, chain: string, gasBudget: string): string {
   const name = p.name;
   const key = actionKey(p.category);
-  if (key === 'lend') return `Supply ${usdExact(position)} of USDC to ${name} on ${chain}, then borrow about 20% against it and keep the debt open. Cost: part of the ${gasBudget} gas budget. Time: 30 minutes.`;
-  if (key === 'lp') return `Provide ${usdExact(position)} of liquidity to ${name}'s deepest pool on ${chain} and keep the LP position. Cost: part of the ${gasBudget} gas budget. Time: 40 minutes.`;
-  if (key === 'bridge') return `Bridge ${usdExact(position)} of USDC to ${chain} through ${name}, then use the bridged balance in its app. Cost: part of the ${gasBudget} gas budget. Time: 30 minutes.`;
-  if (key === 'stake') return `Stake ${usdExact(position)} of ${chain}'s native asset through ${name} and keep the receipt token. Cost: part of the ${gasBudget} gas budget. Time: 20 minutes.`;
-  if (key === 'deriv') return `Deposit ${usdExact(position)} of USDC as margin on ${name}, keep leverage under 2x and make one small hedge. Cost: part of the ${gasBudget} gas budget. Time: 30 minutes.`;
-  if (key === 'rwa') return `Complete ${name}'s KYC on ${chain}, mint ${usdExact(position)} of its yield asset and hold it. Cost: part of the ${gasBudget} gas budget, plus any issuer fee the app states. Time: 60 minutes.`;
-  if (key === 'vault') return `Deposit ${usdExact(position)} into a ${name} vault on ${chain} and keep the vault shares. Cost: part of the ${gasBudget} gas budget. Time: 20 minutes.`;
-  if (key === 'stable') return `Mint ${usdExact(position)} of the stable asset through ${name} on ${chain} at a safe collateral ratio and keep the position. Cost: part of the ${gasBudget} gas budget. Time: 30 minutes.`;
-  if (key === 'cover') return `Buy ${usdExact(position)} of cover from ${name} on ${chain} and keep the policy active. Cost: part of the ${gasBudget} gas budget. Time: 20 minutes.`;
-  if (key === 'predict') return `Fund ${usdExact(position)} on ${name} and place one market position; withdraw after it resolves. Cost: part of the ${gasBudget} gas budget. Time: 20 minutes.`;
-  return `Deposit ${usdExact(position)} of USDC into ${name} on ${chain} and keep the position active. Cost: part of the ${gasBudget} gas budget. Time: 25 minutes.`;
+  if (key === 'lend') return `Supply ${usdExact(position)} of USDC to ${name} on ${chain}, then borrow about 20% against it and keep the debt open. Cost: ${gasBudget} of gas. Time: 30 minutes.`;
+  if (key === 'lp') return `Provide ${usdExact(position)} of liquidity to ${name}'s deepest pool on ${chain} and keep the LP position. Cost: ${gasBudget} of gas. Time: 40 minutes.`;
+  if (key === 'bridge') return `Bridge ${usdExact(position)} of USDC to ${chain} through ${name}, then use the bridged balance in its app. Cost: ${gasBudget} of gas. Time: 30 minutes.`;
+  if (key === 'stake') return `Stake ${usdExact(position)} of ${chain}'s native asset through ${name} and keep the receipt token. Cost: ${gasBudget} of gas. Time: 20 minutes.`;
+  if (key === 'deriv') return `Deposit ${usdExact(position)} of USDC as margin on ${name}, keep leverage under 2x and make one small hedge. Cost: ${gasBudget} of gas. Time: 30 minutes.`;
+  if (key === 'rwa') return `Complete ${name}'s KYC on ${chain}, mint ${usdExact(position)} of its yield asset and hold it. Cost: ${gasBudget} of gas, plus any issuer fee the app states. Time: 60 minutes.`;
+  if (key === 'vault') return `Deposit ${usdExact(position)} into a ${name} vault on ${chain} and keep the vault shares. Cost: ${gasBudget} of gas. Time: 20 minutes.`;
+  if (key === 'stable') return `Mint ${usdExact(position)} of the stable asset through ${name} on ${chain} at a safe collateral ratio and keep the position. Cost: ${gasBudget} of gas. Time: 30 minutes.`;
+  if (key === 'cover') return `Buy ${usdExact(position)} of cover from ${name} on ${chain} and keep the policy active. Cost: ${gasBudget} of gas. Time: 20 minutes.`;
+  if (key === 'predict') return `Fund ${usdExact(position)} on ${name} and place one market position; withdraw after it resolves. Cost: ${gasBudget} of gas. Time: 20 minutes.`;
+  return `Deposit ${usdExact(position)} of USDC into ${name} on ${chain} and keep the position active. Cost: ${gasBudget} of gas. Time: 25 minutes.`;
 }
 
 /** The hold window from the no-token age: younger protocols need a longer qualifying window. */
@@ -1619,21 +1646,21 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, economics: Fa
   const weeklyGas = usdCompact(Math.max(0.01, economics.gas_tx_usd * 1.5));
   const hold = holdDaysFor(age);
   const steps: string[] = [
-    `Create a dedicated wallet for ${p.name} on ${chain}; fund it with ${usdExact(position)} plus about ${gasBudget} for ${economics.gas_tx_count} transactions. Cost: about ${gasBudget}. Time: 10 minutes.`,
+    `Fund a dedicated ${p.name} wallet on ${chain} with ${usdExact(position)} plus ${gasBudget} for ${economics.gas_tx_count} transactions. Cost: ${gasBudget}. Time: 10 minutes.`,
   ];
   if (key === 'rwa') {
-    steps.push(`Finish ${p.name}'s KYC or allowlist on ${chain} before you mint; keep the same wallet for every step. Cost: ${gasBudget} of the gas budget, plus any issuer fee. Time: 60 minutes.`);
+    steps.push(`Finish ${p.name}'s KYC or allowlist on ${chain} before minting; one wallet for every step. Cost: ${gasBudget} plus any issuer fee. Time: 60 minutes.`);
   }
   steps.push(actionSentence(p, position, chain, gasBudget));
-  steps.push(`Make one qualifying action each week for 12 weeks: a deposit, borrow, swap, vote or claim. Cost: about ${weeklyGas} of gas a week. Time: 10-20 minutes a week.`);
-  steps.push(`Hold for at least ${hold} days so the activity lands in more than one snapshot. Cost: the ${usdExact(position)} stays at work. Time: ${hold} days.`);
-  if (key === 'lend') steps.push(`Repay the borrow and withdraw the collateral only after the reward snapshot; keep a health factor above 1.5 while the position is open. Cost: ${gasBudget} of the gas budget. Time: 20 minutes.`);
-  if (key === 'bridge') steps.push(`Route the balance back through ${p.name} before you exit and keep enough gas for the return trip. Cost: ${gasBudget} of the gas budget. Time: 20 minutes.`);
-  if (key === 'deriv') steps.push(`Close or hedge the position before a funding flip and never leave leverage above 2x. Cost: ${gasBudget} of the gas budget. Time: 15 minutes.`);
-  if (key === 'lp') steps.push(`Rebalance the range once a week and withdraw before the pool's fee tier stops paying. Cost: ${weeklyGas} of gas a rebalance. Time: 15 minutes a week.`);
-  steps.push(`Before you withdraw, open ${p.name}'s own app and check its official rewards page; never pay a fee to claim. Cost: $0. Time: 10 minutes.`);
-  steps.push(`Log the wallet, dates, transactions and exit route in a farm journal; unwind or repeat after the claim. Cost: $0. Time: 10 minutes.`);
-  steps.push(`Set an exit rule: leave when net/hour falls below $${VERDICT_FARM_PER_HOUR}/h or the protocol's TVL halves, and write the rule down. Cost: $0. Time: 5 minutes.`);
+  steps.push(`One qualifying action a week for 12 weeks: deposit, borrow, swap, vote or claim. Cost: ${weeklyGas} of gas a week. Time: 10-20 minutes a week.`);
+  steps.push(`Hold ${hold} days so activity lands in more than one snapshot. Cost: ${usdExact(position)} stays at work. Time: ${hold} days.`);
+  if (key === 'lend') steps.push(`Repay and withdraw the collateral after the reward snapshot; keep health factor above 1.5 while open. Cost: ${gasBudget} of gas. Time: 20 minutes.`);
+  if (key === 'bridge') steps.push(`Route the balance back through ${p.name} before exit and keep gas for the return trip. Cost: ${gasBudget} of gas. Time: 20 minutes.`);
+  if (key === 'deriv') steps.push(`Close or hedge before a funding flip; never leave leverage above 2x. Cost: ${gasBudget} of gas. Time: 15 minutes.`);
+  if (key === 'lp') steps.push(`Rebalance the range weekly and withdraw before the fee tier stops paying. Cost: ${weeklyGas} a rebalance. Time: 15 minutes a week.`);
+  steps.push(`Check ${p.name}'s official rewards page before withdrawing; never pay to claim. Cost: $0. Time: 10 minutes.`);
+  steps.push(`Log wallet, dates, transactions and exit route in a farm journal. Cost: $0. Time: 10 minutes.`);
+  steps.push(`Exit rule: leave when net/hour falls under $${VERDICT_FARM_PER_HOUR}/h or TVL halves; write it down. Cost: $0. Time: 5 minutes.`);
   return steps.map(clipStep);
 }
 
@@ -1663,17 +1690,10 @@ export interface BoardRow {
   range_p25_usd: number;
   range_p75_usd: number;
   range_p90_usd: number;
-  model: {
-    log10_tvl: number;
-    growth_pct: number;
-    age_years: number | null;
-    chains_log: number;
-    curve_value_usd: number;
-    curve_log10: number;
-    hinge_adds: number[];
-    capped: boolean;
-  };
-  farm: FarmEconomics;
+  // The curve itself is shared, printed once in radar.value; a row keeps only what the
+  // page cannot read off the snapshot: its log10 TVL, its no-token age and the cap flag.
+  model: { log10_tvl: number; age_years: number | null; capped: boolean };
+  farm: FarmSummary;
   farm_steps: string[];
 }
 
@@ -1831,7 +1851,6 @@ export function buildBoard(snapshot: Snapshot, valueModel: ValueModel = fitValue
     (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0),
   );
   return scored.map((s, i) => {
-    const curve = curveTerms(valueModel, s.p);
     return {
       rank: i + 1,
       slug: s.p.slug,
@@ -1859,21 +1878,17 @@ export function buildBoard(snapshot: Snapshot, valueModel: ValueModel = fitValue
       range_p90_usd: s.range.p90,
       model: {
         log10_tvl: round4(Math.log10(Math.max(1, s.p.tvl_usd))),
-        growth_pct: round4(s.growthPct),
-        age_years: ageYears(snapshot.as_of, s.p.listed_at),
-        chains_log: round4(Math.log1p(s.p.chains.length)),
-        curve_value_usd: Math.round(s.ifLaunch.valueUsd),
-        curve_log10: round4(curve.logValue),
-        hinge_adds: curve.hinges.map((h) => round4(h.add)),
+        age_years: ageYears(snapshot.as_of, s.p.listed_at) === null ? null : round2(ageYears(snapshot.as_of, s.p.listed_at)!),
         capped: s.ifLaunch.capped,
       },
-      farm: s.farm,
+      farm: farmSummary(s.farm),
       farm_steps: farmSteps(s.p, s.age, s.farm),
     };
   });
 }
 
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
+const round2 = (n: number): number => Math.round(n * 100) / 100;
 
 /** The evidence objects, drawn from the fitted models. */
 function valueEvidence(snapshot: Snapshot, model: ValueModel): ValueEvidence {
